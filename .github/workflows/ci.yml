@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: make
+      - run: sh tests/test.sh "$PWD/atch"
+
+  # Releases are static musl builds, so test that combination too.
+  test-musl:
+    runs-on: ubuntu-latest
+    container: alpine:latest
+    timeout-minutes: 10
+    steps:
+      - run: apk add --no-cache gcc musl-dev make python3
+      - uses: actions/checkout@v7
+      - run: make
+      - run: sh tests/test.sh "$PWD/atch"
