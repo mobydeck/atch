@@ -1048,7 +1048,7 @@ fi
 #
 # The critical invariant tested here is scenario A: after MSG_DETACH is sent
 # and acknowledged, `list` must NOT show "[attached]".  This is the exact
-# behaviour enforced by the fix in process_kbd.
+# behavior enforced by the fix in process_kbd.
 
 if command -v python3 >/dev/null 2>&1; then
 
