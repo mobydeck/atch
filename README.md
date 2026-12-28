@@ -31,23 +31,24 @@ controlling terminal. You can detach from it, disconnect, and re-attach later
 from the same or a different terminal, and the program keeps running
 undisturbed.
 
-**Session history survives everything.** Every byte written to the terminal
-is appended to a persistent log file on disk. When you re-attach — whether
-the session is still running, crashed, or you have rebooted the machine — the
-full output history is replayed to your terminal first, so you can see exactly
-what happened and pick up right where you left off. No plugins, no
-configuration, no manual `script` wrappers. Other session managers keep
-history only in memory: when the process dies or the machine reboots, the
-output is gone. With `atch` it is on disk until you clear it.
+**Session history survives everything.** Everything written to the terminal
+is appended to a persistent log file on disk, which keeps at least the most
+recent 1 MB by default. When you open the session again — whether it is still
+running, crashed, or you have rebooted the machine — that history is replayed
+to your terminal first, so you can see what happened and pick up right where
+you left off. No plugins, no configuration, no manual `script` wrappers. Other
+session managers keep history only in memory, if at all: when the process dies
+or the machine reboots, the output is gone. With `atch` it stays on disk until
+you clear it or newer output replaces it.
 
 ## Features
 
 - Attach and detach from running programs
 - Multiple clients can attach to the same session simultaneously
 - **No terminal emulation** — raw output stream is passed through unchanged
-- Sessions persist across disconnects, crashes, and reboots
-- **Full session history on disk** — every line ever written is saved and replayed on re-attach
-- **History survives process exit** — re-opening a session shows the complete prior output before starting fresh
+- Sessions keep running when you disconnect; their history also survives crashes and reboots
+- **Session history on disk** — recent output (1 MB by default, configurable) is saved and replayed on re-attach
+- **History survives process exit** — re-opening a session shows its saved output before starting fresh
 - Push stdin directly to a running session
 - List sessions with liveness status; `list -a` also shows exited sessions that still have a log on disk
 - **One-command cleanup** — `rm <session>` or `rm -a` removes stale/exited sessions and their logs
@@ -95,6 +96,17 @@ is the right default.
 make
 ```
 
+This needs GNU make and a C compiler. The makefile calls `gcc`; use
+`make CC=cc` if your compiler has another name.
+
+- **Linux:** the binary is linked statically, so the static C library must be
+  installed (`glibc-static` on RHEL and Fedora). `make build-docker` builds the
+  same kind of musl binary as the releases, using an Alpine container.
+- **macOS:** install the Xcode command line tools (`xcode-select --install`).
+  The binary is linked dynamically.
+- **FreeBSD:** install `gmake` and run `gmake CC=cc`. FreeBSD is not covered by
+  the automated tests.
+
 ## Usage
 
 ```
@@ -117,28 +129,31 @@ If no command is given, `$SHELL` is used.
 | `start <session> [cmd...]` | Create a new session, detached (atch exits immediately). Prints a confirmation on success. |
 | `run <session> [cmd...]` | Like `start`, but atch stays in the foreground instead of daemonizing. |
 | `push <session>` | Copy stdin verbatim to the session. |
-| `kill [-f] <session>` | Gracefully stop a session (SIGTERM, then SIGKILL after 5 s if needed). With `-f` / `--force`, skip the grace period and send SIGKILL immediately. |
+| `kill [-f] <session>` | Gracefully stop a session and its foreground job (SIGTERM, then SIGKILL after 5 s if needed). With `-f` / `--force`, skip the grace period and send SIGKILL immediately. |
 | `clear [<session>]` | Truncate the on-disk session log. Defaults to the current session when run inside one. |
 | `tail [-f] [-n N] <session>` | Print the last N lines of the session log (default: 10). Works for both running and exited sessions. With `-f`, follow new output as it is written (useful for monitoring a running session without attaching). |
-| `list [-a]` | List sessions. Shows `[attached]` when a client is connected, `[stale]` for leftover sockets with no running master. With `-a`, also shows `[exited]` sessions that have a log file but are no longer running. Prints `(no sessions)` when the list is empty. |
-| `rm [-a] [<session>]` | Remove a session and its log. Refuses if the session is currently running — use `kill` first. Works on stale (socket exists but process is dead) and exited (log only) sessions. With `-a`, sweeps all stale and exited sessions at once. |
-| `current` | Print the current session name and exit 0 if inside a session; exit 1 silently if not. |
+| `list [-a]` | List sessions. Shows `[attached]` when a client is connected, `[stale]` for leftover sockets with no running master. With `-a`, also shows `[exited]` sessions that have a log file but are no longer running. Prints `(no sessions)` when the list is empty. Covers only sessions in the default directory, not those created with a path. |
+| `rm [-a] [<session>]` | Remove a session and its log. Refuses if the session is currently running — use `kill` first. Works on stale (socket exists but process is dead) and exited (log only) sessions. With `-a`, sweeps all stale and exited sessions in the default directory at once; remove sessions created with a path one by one. |
+| `current` | Print the current session name and exit 0 if inside a session; exit 1 silently if not. Relies on `ATCH_SESSION` (see [Session storage](#session-storage)). |
 
 Short aliases: `a` → `attach`, `n` → `new`, `s` → `start`, `p` → `push`,
 `k` → `kill`, `l` / `ls` → `list`.
 
 ## Options
 
-Options can appear before the subcommand, before the session name, or after the session name.
+Options can always appear before the subcommand (`atch -q start work`). With
+`attach`, `new`, `start` and `run` they can also appear before or after the
+session name, and with plain `atch <session>` after it. The other commands
+accept only their own flags after the command name.
 
 | Flag | Description |
 |------|-------------|
 | `-e <char>` | Set the detach character. Accepts `^X` notation. Default: `^\`. |
 | `-E` | Disable the detach character entirely. |
 | `-r <method>` | Redraw method on attach: `none`, `ctrl_l`, or `winch` (default). |
-| `-R <method>` | Clear method on attach: `none` or `move`. |
+| `-R <method>` | Clear method on attach: `none` or `move`. `move` resets the terminal after the history has been replayed, so the replayed output is wiped from the screen. |
 | `-z` | Disable suspend-key (`^Z`) processing (pass it to the program instead). |
-| `-q` | Suppress informational messages. |
+| `-q` | Suppress informational messages. `kill` without `-f` still reports the result. |
 | `-t` | Disable VT100 assumptions. |
 | `-C <size>` | Set the on-disk log cap for the session being created. Accepts a bare number (bytes), or a number with `k`/`K` (KiB) or `m`/`M` (MiB) suffix. `0` disables the log entirely. Default: `1m`. |
 
@@ -243,11 +258,31 @@ When `$HOME` is unset or empty, `atch` looks up the home directory from the
 system user database (`/etc/passwd`). If that also yields nothing useful (or
 points to `/`), sockets fall back to `/tmp/.atch-<uid>/`.
 
+The session directory must be a real directory (not a symlink), owned by you,
+with mode `0700`. `atch` creates it that way and refuses to use it otherwise.
+If you see `refusing to use directory with mode ...`, fix it with:
+
+```sh
+chmod 700 ~/.cache/atch
+```
+
+Each session uses up to three files:
+
+| File | Purpose |
+|------|---------|
+| `<session>` | The socket. Exists while the session is running, or is left behind (`[stale]`) if it was killed abruptly. |
+| `<session>.log` | The on-disk history. Kept after the session ends. |
+| `<session>.ppid` | Process ID of the session's program, used to detect self-attach. Removed when the session ends. |
+
 To use a custom path, include a `/` in the session name:
 
 ```sh
 atch new /tmp/mysession
 ```
+
+The files are then stored at that path. `atch list` and `atch rm -a` only look
+in the default directory, so they do not see these sessions; use the same path
+with `attach`, `tail`, `kill` and `rm`.
 
 `atch` sets the `ATCH_SESSION` environment variable inside each session to a
 colon-separated ancestry chain of socket paths, outermost first. A
@@ -258,20 +293,24 @@ outer session:   ATCH_SESSION=/home/user/.cache/atch/outer
 inner session:   ATCH_SESSION=/home/user/.cache/atch/outer:/home/user/.cache/atch/inner
 ```
 
-This serves two purposes: self-attach prevention (any ancestor in the chain
-is rejected) and session detection from scripts. Use `atch current` to get
-the human-readable session name — it prints just the basenames separated by
-` > `:
+This serves two purposes: self-attach prevention and session detection from
+scripts. Attaching to any session in the chain is refused, but only when the
+process really runs inside the innermost one. A value that leaked out of a
+session, for example through a terminal emulator started from inside it, does
+not block attaching.
+
+Use `atch current` to get the human-readable session name — it prints just the
+basenames separated by ` > `:
 
 ```sh
 # exit code: 0 inside a session, 1 outside
-atch current && echo "inside session: $(atch current)"
+name=$(atch current) && echo "inside session: $name"
 
 # nested session example:
 # outer > inner
 
-# shell prompt example (bash/zsh PS1)
-PS1='$(atch current 2>/dev/null && echo "[$(atch current)] ")$ '
+# shell prompt example (bash; zsh also needs: setopt PROMPT_SUBST)
+PS1='$(s=$(atch current 2>/dev/null) && echo "[$s] ")$ '
 ```
 
 To test whether you are inside any `atch` session:
@@ -280,32 +319,41 @@ To test whether you are inside any `atch` session:
 [ -n "$ATCH_SESSION" ] && echo "inside a session"
 ```
 
+Both this test and `atch current` only read the variable, so they also report a
+session when the value has leaked out of one.
+
 ## Session history
 
-`atch` keeps two complementary history stores, both replayed automatically
-whenever you attach — no configuration required.
+`atch` keeps two history stores: a log on disk and a buffer in memory. When you
+attach, it replays the log, or the buffer if there is no log. No configuration
+is required.
 
 ### On-disk log (persistent)
 
-Every byte written to the pty is appended to a log file on disk
-(`~/.cache/atch/<session>.log`). The log persists across everything:
+Everything written to the pty is appended to a log file on disk
+(`~/.cache/atch/<session>.log`). Once the log reaches its size limit, the
+oldest output is dropped. The log persists across everything:
 
 - **Detach / re-attach** — re-attaching to a running session replays the
-  complete history before the live stream begins.
-- **Session exit** — once the program exits, the full output remains on disk.
+  log before the live stream begins.
+- **Session exit** — once the program exits, the log remains on disk.
   Running `atch mysession` again starts a fresh session but first shows
-  everything from the previous one, so you know exactly what it did. Use
+  the log from the previous one, so you know what it did. Use
   `atch list -a` to see all sessions that still have a log, including exited ones.
 - **Machine reboot** — the log file survives a reboot. The next time you
-  open the session you see the complete prior output before the new shell
-  starts.
+  open the session with `atch mysession` you see the saved output before the
+  new shell starts.
 - **Crash recovery** — if the session process is killed unexpectedly, the
-  log is intact. Nothing is lost.
+  log stays on disk.
 
-This is fundamentally different from `tmux`, `screen`, and `dtach`: they hold
-history only in memory. When the process exits or the machine restarts, the
-output is gone. With `atch` the raw byte stream is on disk until you
-explicitly clear it with `atch clear` (or `atch clear <session>`).
+The strict `atch attach` does not replay the log of a session that is no longer
+running; it only reports the error. Use `atch tail` to read such a log.
+
+This is fundamentally different from `tmux` and `screen`, which hold history
+only in memory, and from `dtach`, which keeps none. When the process exits or
+the machine restarts, their output is gone. With `atch` the raw byte stream
+stays on disk until newer output replaces it or you clear it with `atch clear`
+(or `atch clear <session>`).
 
 To inspect the log without attaching to the session, use `atch tail`:
 
@@ -317,8 +365,9 @@ atch tail -f mysession       # follow live output
 
 This works whether the session is running, exited, or from a previous boot.
 
-The log is capped at 1 MB by default; once it exceeds that, only the most
-recent 1 MB is kept. You can change the cap per session with `-C`:
+The log cap is 1 MB by default. The log is trimmed back to the most recent 1 MB
+from time to time rather than on every write, so the file can grow to about
+twice the cap in between. You can change the cap per session with `-C`:
 
 ```sh
 atch -C 4m new mysession       # 4 MB cap
@@ -333,24 +382,27 @@ of a dead session (after the master has exited) is unavailable.
 To change the compiled-in default, build with:
 
 ```sh
-make CFLAGS="-DLOG_MAX_SIZE=$((4*1024*1024))"
+make clean
+make CC="gcc -DLOG_MAX_SIZE=$((4*1024*1024))"
 ```
+
+Setting it through `CC` keeps the makefile's own `CFLAGS`, which hold the
+optimization level and the version number.
 
 ### In-memory ring buffer
 
-While the session is running, `atch` maintains a 128 KB ring buffer in the
-master process. It is the primary replay source when you re-attach: the ring
-replays the most recent output instantly so your display is current. When the
-on-disk log is also present it covers the full history; when logging is
-disabled (`-C 0`) the ring is the only replay source available while the
-session is live.
+While the session is running, `atch` maintains a 128 KB ring buffer of the most
+recent output in the master process. It is replayed when there is no on-disk log
+to read, for example when logging is disabled with `-C 0`, and when you resume
+an attached client that you suspended with `^Z`.
 
 The ring is lost when the master exits; the on-disk log covers that case.
 
 To adjust the ring size, build with:
 
 ```sh
-make CFLAGS="-DSCROLLBACK_SIZE=$((256*1024))"
+make clean
+make CC="gcc -DSCROLLBACK_SIZE=$((256*1024))"
 ```
 
 The value must be a power of two.
@@ -364,7 +416,7 @@ atch clear            # inside a session — clears the current session's log
 atch clear mysession  # from outside — clear a named session's log
 ```
 
-To completely remove a session that is no longer running (deletes both the socket file and the log):
+To completely remove a session that is no longer running (deletes the log and any leftover socket and `.ppid` files):
 
 ```sh
 atch rm mysession     # remove one stale or exited session
@@ -377,7 +429,7 @@ To clear the log automatically whenever you run `clear`, add a shell function
 to your `.bashrc` / `.zshrc`:
 
 ```sh
-clear() { command clear; [ -n "$ATCH_SESSION" ] && atch clear 2>/dev/null; }
+clear() { command clear; [ -z "$ATCH_SESSION" ] || atch -q clear; }
 ```
 
 This only fires for the literal `clear` command, not for full-screen programs
@@ -399,7 +451,8 @@ atch -l                        # same as: atch list
 atch -i                        # same as: atch current
 ```
 
-Existing scripts do not need to be updated.
+Existing scripts do not need to be updated. The one difference is that `-A`, `-c`
+and `-n` do not print the "created" or "started" confirmation.
 
 ## License
 

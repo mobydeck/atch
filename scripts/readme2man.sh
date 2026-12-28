@@ -106,13 +106,10 @@ cat <<'EOF'
 # ENVIRONMENT
 
 **ATCH_SESSION**
-:   Set to the socket path of the current session inside the master's child
-    process. Used to detect when a terminal is already inside a session and to
-    prevent direct recursive self-attach.
-
-**ATCH_SESSIONS**
-:   Colon-delimited ancestry chain of socket paths, accumulated across nested
-    sessions. Prevents indirect recursive attach (e.g. A → B → A).
+:   Set inside each session to a colon-separated chain of socket paths,
+    outermost session first. Used by **atch current** and **atch clear** to find
+    the current session, and to prevent direct and indirect recursive attach
+    (e.g. A → B → A).
 
 **SHELL**
 :   Default command when none is given on the command line.
@@ -127,14 +124,19 @@ cat <<'EOF'
 
 **~/.cache/atch/**
 :   Default directory for session sockets and log files. Created automatically.
+    Must be owned by the user with mode 0700.
 
 **/tmp/.atch-**_UID_**/**
-:   Fallback socket directory when **$HOME** is unset.
+:   Fallback directory when no usable home directory is found.
 
 _SOCKET_**.log**
 :   Persistent session output log written alongside each socket.
-    Replayed automatically on re-attach — whether the session is still
+    Replayed when the session is opened again — whether it is still
     running, has exited, crashed, or the machine has been rebooted.
+
+_SOCKET_**.ppid**
+:   Process ID of the session's program, used to detect self-attach. Removed
+    when the session ends.
 
 EOF
 
