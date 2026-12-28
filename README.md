@@ -1,69 +1,87 @@
+<div align="center">
+
 # atch
 
-`atch` is a small C utility that lets you attach and detach terminal sessions,
-similar to the detach feature of `screen/tmux` — but without the terminal emulation,
-multiple windows, or other overhead.
+**Detach from a terminal program, come back later. Nothing in between.**
 
-**The key property of `atch` is transparency.** It does not interpose a
-terminal emulator between you and your program. The raw byte stream flows
-directly from the pty to your terminal, exactly as if you had run the program
-in a plain shell. This means:
+[![CI](https://github.com/mobydeck/atch/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mobydeck/atch/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/mobydeck/atch)](https://github.com/mobydeck/atch/releases/latest)
+[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-- **Mouse works.** Mouse reporting, click events, and drag sequences pass
-  through unmodified. No escape-sequence re-encoding, no `set -g mouse on`,
-  no fighting with terminfo databases.
-- **Scroll works.** Programs that use the alternate screen buffer, or that
-  emit their own scroll sequences, behave identically inside and outside an
-  `atch` session. There is nothing to configure.
-- **Colors and graphics work.** True-color, sixel, kitty graphics, OSC
-  sequences — all pass through untouched.
-- **`$TERM` is unchanged.** `atch` does not set or override your terminal
-  type. The program sees exactly the same `$TERM` your shell uses.
+[Install](#installation) · [Quick start](#quick-start) · [Commands](#commands) · [Examples](#examples) · [How it compares](#how-it-compares)
 
-In contrast, `tmux` and `screen` implement their own terminal emulators.
-They re-encode the output stream, which frequently breaks mouse support,
-scroll behavior, and newer terminal features unless you find and apply the
-right obscure configuration knob — and then remember it on every new machine.
-With `atch` there is nothing to remember, because there is nothing in the way.
+<img src="docs/demo.gif" width="720" alt="A deploy script runs in an atch session, keeps running while detached, and its full output is there after attaching again">
 
-When a program runs inside an `atch` session it is protected from the
-controlling terminal. You can detach from it, disconnect, and re-attach later
-from the same or a different terminal, and the program keeps running
-undisturbed.
+</div>
 
-**Session history survives everything.** Everything written to the terminal
-is appended to a persistent log file on disk, which keeps up to 1 MB of the most
-recent output by default. When you open the session again — whether it is still
-running, crashed, or you have rebooted the machine — that history is replayed
-to your terminal first, so you can see what happened and pick up right where
-you left off. No plugins, no configuration, no manual `script` wrappers. Other
-session managers keep history only in memory, if at all: when the process dies
-or the machine reboots, the output is gone. With `atch` it stays on disk until
-you clear it or newer output replaces it.
+`atch` is a small C utility that keeps terminal programs running after you
+disconnect, like the detach feature of `tmux` and `screen`, but without their
+terminal emulation, windows and configuration.
+
+**It is transparent.** The raw output of your program goes straight to your
+terminal, as if you had started it in a plain shell. Mouse, scrolling, true color,
+images and `$TERM` work the way they do without `atch`, because there is nothing
+in the way.
+
+**It remembers.** Recent output is kept in a log on disk and replayed when you open
+the session again, even if the program has ended, crashed, or the machine was
+rebooted in the meantime.
+
+## Quick start
+
+```sh
+atch work                # open the session "work", or create it
+                         # press Ctrl-\ to detach
+atch list                # see what is running
+atch work                # come back
+```
+
+Anything you can run in a terminal works, not just a shell:
+
+```sh
+atch build make -j4      # open a session that runs a command
+atch start sync ./sync   # start one in the background
+atch tail -f sync        # watch it without attaching
+atch kill sync           # stop it
+```
 
 ## Features
 
-- Attach and detach from running programs
-- Multiple clients can attach to the same session simultaneously
-- **No terminal emulation** — raw output stream is passed through unchanged
-- Sessions keep running when you disconnect; their history also survives crashes and reboots
-- **Session history on disk** — recent output (1 MB by default, configurable) is saved and replayed on re-attach
-- **History survives process exit** — re-opening a session shows its saved output before starting fresh
-- Push stdin directly to a running session
-- Read a session's log without attaching to it
-- Rename sessions, even from inside
-- List sessions with liveness status; `list -a` also shows exited sessions that still have a log on disk
-- **One-command cleanup** — `rm <session>` or `rm -a` removes stale/exited sessions and their logs
-- Prevents accidental recursive self-attach
-- Tab completion for bash and zsh
-- Tiny and auditable
+- **Nothing to configure.** No escape sequences rewritten, no terminfo entries, no
+  configuration file.
+- **History on disk.** The last 1 MB of output by default, readable without
+  attaching (`atch log`, `atch tail -f`).
+- **Clean re-attach.** Mouse reporting, the alternate screen and other terminal
+  modes are restored, and turned off again when you detach.
+- **Several terminals at once.** Attach to the same session from as many as you like.
+- **Made for scripts.** Start sessions in the background, push input to them, and
+  check exit codes.
+- **Easy housekeeping.** List, rename, kill and clean up sessions, with tab
+  completion for bash and zsh.
+- **Safe nesting.** A session inside a session works; attaching to yourself is refused.
+- **Small.** On Linux, one static binary with no dependencies, built from a few C
+  files that you can read yourself.
+
+## How it compares
+
+| | atch | tmux, screen | dtach |
+|---|:---:|:---:|:---:|
+| Programs keep running after you disconnect | ✓ | ✓ | ✓ |
+| Several terminals on one session | ✓ | ✓ | ✓ |
+| Output reaches your terminal unchanged | ✓ | – | ✓ |
+| Recent output is there when you re-attach | ✓ | ✓ | – |
+| History survives exit, crash and reboot | ✓ | – | – |
+| Windows and panes | – | ✓ | – |
+
+If you want windows and panes, use `tmux`. If your terminal already has tabs and
+splits and you only want programs to survive a disconnect, use `atch`.
 
 ## Installation
 
-The easiest way to get `atch` is to download a pre-built binary from the
-[GitHub releases page](https://github.com/mobydeck/atch/releases). The release
-binaries are statically linked against musl libc — they run on any Linux
-distribution with no dependencies. Just download and extract:
+### Linux
+
+The [release binaries](https://github.com/mobydeck/atch/releases) are static and run
+on any distribution, on x86-64 and arm64:
 
 ```sh
 arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
@@ -73,35 +91,23 @@ sudo mv atch /usr/local/bin/
 rm -f atch.tgz
 ```
 
-Or download the `.tgz` from the releases page and extract it manually. It also
-contains the manual page (`atch.1`) and the [shell completion](#shell-completion).
+The archive also contains the manual page (`atch.1`) and the
+[shell completion](#shell-completion).
 
-## Why C and a static binary?
-
-`atch` sits between your keyboard and your running program at the lowest
-level of the Unix process model: it opens pseudo-terminals, manages Unix
-domain sockets, and forwards raw byte streams. These are system-level
-operations that map directly to C system calls. There is no meaningful
-runtime overhead to hide, no framework to bring in, and no interpreter to
-start — the binary does exactly what it advertises and nothing else.
-
-The release binaries are statically linked against
-[musl libc](https://musl.libc.org/). A static musl binary is a
-**single self-contained file** that carries everything it needs. You copy
-it to any Linux machine — Ubuntu, Debian, Alpine, RHEL, a bare container
-image, a two-year-old distro — and it runs. There are no shared library
-version mismatches, no `apt install`, no `LD_LIBRARY_PATH` gymnastics. For
-a small tool you want to drop onto servers and forget about, a static binary
-is the right default.
-
-## Building from source
+### macOS, or from source
 
 ```sh
+git clone https://github.com/mobydeck/atch.git
+cd atch
 make
+sudo make install
 ```
 
-This needs GNU make and a C compiler. The makefile calls `gcc`; use
-`make CC=cc` if your compiler has another name.
+This needs GNU make and a C compiler, and installs the binary and the bash completion
+under `/usr/local`.
+
+<details>
+<summary>Platform notes and install options</summary>
 
 - **Linux:** the binary is linked statically, so the static C library must be
   installed (`glibc-static` on RHEL and Fedora). `make build-docker` builds the
@@ -110,19 +116,17 @@ This needs GNU make and a C compiler. The makefile calls `gcc`; use
   The binary is linked dynamically.
 - **FreeBSD:** install `gmake` and run `gmake CC=cc`. FreeBSD is not covered by
   the automated tests.
-
-To install the binary and the bash completion under `/usr/local`:
-
-```sh
-sudo make install
-```
+- **Another compiler:** the makefile calls `gcc`; use `make CC=cc` if yours has
+  another name.
 
 Set `PREFIX` for another place, for example `make install PREFIX="$HOME/.local"`, and
 `DESTDIR` to build a package. The manual page is included if you have built it
 with `make man`, which needs [pandoc](https://pandoc.org/). `make uninstall` with
 the same settings removes the files again.
 
-## Shell completion
+</details>
+
+### Shell completion
 
 [completions/atch.bash](completions/atch.bash) completes commands, options,
 session names and the command to run in a session. `make install` puts it where
@@ -146,32 +150,47 @@ atch [<session> [command...]]   Attach to session or create it (default)
 atch <command> [options] ...
 ```
 
-Sessions are identified by name. A bare name (no `/`) is stored as a socket
-under `~/.cache/atch/`. A name containing `/` is used as-is as a filesystem path.
+A session has a name, which is stored as a socket under `~/.cache/atch/`. A name
+that contains a `/` is used as a file system path instead. If no command is given,
+`$SHELL` is used.
 
-If no command is given, `$SHELL` is used.
-
-A session that has the same name as a command, such as `log`, needs the command
-spelled out: `atch attach log`.
+> [!NOTE]
+> A session that has the same name as a command, such as `log`, needs the command
+> spelled out: `atch attach log`.
 
 ## Commands
 
+### Open and create
+
 | Command | Description |
 |---------|-------------|
-| `atch [<session> [cmd...]]` | Attach to a session, or create it if it doesn't exist (default behavior). Prints a confirmation when a new session is created. |
-| `attach <session>` | Strict attach — fail if the session does not exist. |
-| `new <session> [cmd...]` | Create a new session and attach to it. Prints a confirmation before attaching. |
-| `start <session> [cmd...]` | Create a new session, detached (atch exits immediately). Prints a confirmation on success. |
-| `run <session> [cmd...]` | Like `start`, but atch stays in the foreground instead of daemonizing. |
-| `push <session>` | Copy stdin verbatim to the session. |
-| `kill [-f] <session>` | Gracefully stop a session and its foreground job (SIGTERM, then SIGKILL after 5 s if needed). With `-f` / `--force`, skip the grace period and send SIGKILL immediately. |
-| `clear [<session>]` | Truncate the on-disk session log. Defaults to the current session when run inside one. |
-| `log [-f] [-n N] <session>` | Print the session log, or only its last N lines. Works for both running and exited sessions. With `-f`, follow new output as it is written (useful for monitoring a running session without attaching). |
+| `atch <session> [cmd...]` | Attach to a session, or create it if it doesn't exist. |
+| `attach <session>` | Attach, but fail if the session isn't running. |
+| `new <session> [cmd...]` | Create a session and attach to it. |
+| `start <session> [cmd...]` | Create a session in the background. |
+| `run <session> [cmd...]` | Like `start`, but `atch` itself stays in the foreground, for example under a service manager. |
+
+### Look and interact
+
+| Command | Description |
+|---------|-------------|
+| `list [-a]` | List sessions. `[attached]` means that a terminal is connected, `[stale]` that the session died without cleaning up. `-a` adds `[exited]` sessions that still have a log. |
+| `log [-f] [-n N] <session>` | Print the session log, or only its last N lines. Works for running and exited sessions. `-f` follows new output. |
 | `tail [-f] [-n N] <session>` | Like `log`, but print only the last 10 lines unless `-n` says otherwise. |
-| `list [-a]` | List sessions. Shows `[attached]` when a client is connected, `[stale]` for leftover sockets with no running master. With `-a`, also shows `[exited]` sessions that have a log file but are no longer running. Prints `(no sessions)` when the list is empty. Covers only sessions in the default directory, not those created with a path. |
-| `rm [-a] [<session>]` | Remove a session and its log. Refuses if the session is currently running — use `kill` first. Works on stale (socket exists but process is dead) and exited (log only) sessions. With `-a`, sweeps all stale and exited sessions in the default directory at once; remove sessions created with a path one by one. |
-| `rename [<session>] <name>` | Give a session a new name, whether it is running or not. Renames the current session if only the new name is given. |
-| `current` | Print the current session name and exit 0 if inside a session; exit 1 silently if not. Relies on `ATCH_SESSION` (see [Session storage](#session-storage)). |
+| `push <session>` | Send stdin to the session as if it was typed. |
+| `current` | Print the name of the session you are in. Exits with 1 outside of a session. |
+
+### Manage
+
+| Command | Description |
+|---------|-------------|
+| `kill [-f] <session>` | Stop a session and its foreground job: SIGTERM, then SIGKILL after 5 seconds if needed. `-f` (`--force`) sends SIGKILL right away. |
+| `rename [<session>] <name>` | Rename a session, running or not. Without `<session>`, rename the one you are in. |
+| `clear [<session>]` | Empty the session log. Without `<session>`, that of the one you are in. |
+| `rm [-a] [<session>]` | Remove a stale or exited session and its log. `-a` removes all of them. Running sessions are refused; use `kill` first. |
+
+`list` and `rm -a` cover the [session directory](#session-storage), not sessions that
+were created with a path.
 
 Short aliases: `a` → `attach`, `n` → `new`, `s` → `start`, `p` → `push`,
 `k` → `kill`, `l` / `ls` → `list`.
@@ -203,110 +222,53 @@ atch new mysession -- grep -r foo /var/log
 
 ## Examples
 
-**Start a shell session named `work` and attach to it:**
+**Work in a session**
+
 ```sh
-atch work
+atch work                      # open or create it; Ctrl-\ detaches
+atch new build -- make -j4     # run a command instead of a shell
+atch attach work               # fail if it isn't running
+atch attach -n 100 work        # replay only the last 100 lines
+atch -e '^A' attach work       # detach with Ctrl-A instead
 ```
 
-**Start a specific command in a named session:**
-```sh
-atch new build -- make -j4
-```
+**Keep a shell open after the command ends**
 
-**Attach to an existing session, creating it if needed:**
-```sh
-atch work
-```
-
-**Strict attach — fail if the session is not running:**
-```sh
-atch attach work
-```
-
-**Detach** from a running session: press `^\` (Ctrl-\\). The session and its
-program keep running.
-
-**Re-attach** later:
-```sh
-atch work
-```
-
-**Run a command fully detached (no terminal needed):**
-```sh
-atch start daemon myserver
-# atch: session 'daemon' started
-```
-
-Use `-q` to suppress confirmation messages in scripts:
-```sh
-atch start -q daemon myserver
-```
-
-**Send keystrokes to a running session:**
-```sh
-printf 'ls -la\n' | atch push work
-```
-
-**Use a custom detach character:**
-```sh
-atch -e '^A' attach work
-```
-
-**List all sessions:**
-```sh
-atch list
-```
-
-**List sessions including those that have exited but still have a log:**
-```sh
-atch list -a
-```
-
-**Inspect the last 20 lines of a session log:**
-```sh
-atch tail -n 20 work
-```
-
-**Read or search the whole log:**
-```sh
-atch log work | less -R
-atch log work | grep -a error
-```
-
-**Attach, but replay only the last 100 lines:**
-```sh
-atch attach -n 100 work
-```
-
-**Rename a session:**
-```sh
-atch rename work project   # from anywhere
-atch rename project        # from inside the session
-```
-
-**Keep a shell open after the command ends:**
 ```sh
 atch new build -- sh -c 'make -j4; exec "$SHELL"'
 ```
 
-**Follow a session's output without attaching:**
+**Run something in the background**
+
 ```sh
-atch tail -f work
+atch start daemon myserver     # atch: session 'daemon' started
+atch start -q daemon myserver  # the same without the message, for scripts
+printf 'reload\n' | atch push daemon
 ```
 
-**Kill a session:**
+**Read the output**
+
 ```sh
-atch kill work
+atch tail -n 20 work           # the last 20 lines
+atch tail -f work              # follow it without attaching
+atch log work | less -R        # everything
+atch log work | grep -a error
 ```
 
-**Remove a stale or exited session (socket + log):**
+**Clean up**
+
 ```sh
-atch rm crashed-job
+atch list -a                   # including exited sessions
+atch rename work project       # inside the session: atch rename project
+atch kill project
+atch rm project                # remove the log of an exited session
+atch rm -a                     # remove all that are no longer running
 ```
 
-**Sweep all stale and exited sessions in one go:**
+**Reach a session on another machine**
+
 ```sh
-atch rm -a
+ssh -t server atch work
 ```
 
 ## Session storage
@@ -320,11 +282,10 @@ points to `/`), sockets fall back to `/tmp/.atch-<uid>/`.
 
 The session directory must be a real directory (not a symlink), owned by you,
 with mode `0700`. `atch` creates it that way and refuses to use it otherwise.
-If you see `refusing to use directory with mode ...`, fix it with:
 
-```sh
-chmod 700 ~/.cache/atch
-```
+> [!TIP]
+> If you see `refusing to use directory with mode ...`, run
+> `chmod 700 ~/.cache/atch`.
 
 Set `ATCH_SESSION_DIR` to keep the sessions somewhere else:
 
@@ -335,8 +296,9 @@ export ATCH_SESSION_DIR=/srv/me/atch
 It must be an absolute path without colons, and the same rules for the owner and
 mode apply. `atch` only sees the sessions in the directory that is currently set.
 
-These permissions are the only access control: any process that runs as your user
-can read, type into and stop your sessions, and other users cannot.
+> [!IMPORTANT]
+> These permissions are the only access control: any process that runs as your user
+> can read, type into and stop your sessions, and other users cannot.
 
 Each session uses up to three files:
 
@@ -472,6 +434,9 @@ When the log is disabled with `-C 0`, re-attaching to a **running** session
 still replays recent output from the in-memory ring buffer. Only cold replay
 of a dead session (after the master has exited) is unavailable.
 
+<details>
+<summary>Change the default when building</summary>
+
 To change the compiled-in default, build with:
 
 ```sh
@@ -482,6 +447,8 @@ make CC="gcc -DLOG_MAX_SIZE=$((4*1024*1024))"
 Setting it through `CC` keeps the makefile's own `CFLAGS`, which hold the
 optimization level and the version number.
 
+</details>
+
 ### In-memory ring buffer
 
 While the session is running, `atch` maintains a 128 KB ring buffer of the most
@@ -491,6 +458,9 @@ an attached client that you suspended with `^Z`.
 
 The ring is lost when the master exits; the on-disk log covers that case.
 
+<details>
+<summary>Change the size when building</summary>
+
 To adjust the ring size, build with:
 
 ```sh
@@ -499,6 +469,8 @@ make CC="gcc -DSCROLLBACK_SIZE=$((256*1024))"
 ```
 
 The value must be a power of two.
+
+</details>
 
 ### Clearing history
 
@@ -527,6 +499,14 @@ clear() { command clear; [ -z "$ATCH_SESSION" ] || atch -q clear; }
 
 This only fires for the literal `clear` command, not for full-screen programs
 like `vim` or `htop` that also erase the terminal.
+
+## Why C and a static binary?
+
+`atch` opens pseudo-terminals, listens on Unix sockets and forwards bytes. These are
+system calls, and C maps to them directly: no runtime, no framework, no interpreter
+to start. The release binaries are linked statically against
+[musl libc](https://musl.libc.org/), so you can copy the one file to any Linux
+machine, from a bare container to an old server, and it runs.
 
 ## Backward compatibility
 

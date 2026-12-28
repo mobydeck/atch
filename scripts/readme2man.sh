@@ -4,11 +4,16 @@
 # Usage: bash scripts/readme2man.sh [README.md] > atch.1.md
 # Then:  pandoc --standalone -t man atch.1.md -o atch.1
 #
+# Badges and images (the <div> around the title) are dropped, GitHub alerts and
+# <details> become plain paragraphs.
+#
 # Section mapping:
 #   # atch                    -> NAME description + DESCRIPTION body
 #   ## Features               -> DESCRIPTION subsection
-#   ## Building               -> dropped
-#   ## Shell completion       -> dropped
+#   ## Quick start            -> dropped
+#   ## How it compares        -> dropped
+#   ## Installation           -> dropped
+#   ## Why C and ...          -> dropped
 #   ## Usage                  -> SYNOPSIS
 #   ## Commands               -> COMMANDS
 #   ## Options                -> OPTIONS
@@ -20,7 +25,12 @@
 
 set -euo pipefail
 
-README="${1:-README.md}"
+# Turn what only GitHub renders into plain Markdown.
+README=$(mktemp)
+trap 'rm -f "$README"' EXIT
+sed -E -e 's/^> \[!([A-Z])([A-Z]+)\]$/> **\1\2:**/' \
+	-e 's|^<summary>(.*)</summary>$|**\1**|' \
+	-e '/^<\/?details>$/d' "${1:-README.md}" > "$README"
 DATE=$(date +%Y-%m-%d)
 
 # Print the body of a ## TITLE section (stops at the next # or ## heading).
@@ -43,7 +53,10 @@ intro() {
 	awk '
 		/^```/ { fence = !fence }
 		fence  { if (found) print; next }
+		/^<div/ { div=1 }
+		/^<\/div>/ { div=0; next }
 		/^#[[:space:]]/ { if (found) exit; found=1; next }
+		div { next }
 		/^##[[:space:]]/ { if (found) exit }
 		found { print }
 	' "$README"
