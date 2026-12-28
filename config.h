@@ -1,6 +1,8 @@
 #define HAVE_LIBUTIL 1
 #ifdef __APPLE__
 #define HAVE_UTIL_H 1
+#elif defined(__FreeBSD__)
+#define HAVE_LIBUTIL_H 1
 #else
 #define HAVE_PTY_H 1
 #endif

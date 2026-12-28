@@ -878,7 +878,7 @@ int master_main(char **argv, int waitattach, int dontfork)
 	return 0;
 }
 
-#ifndef HAVE_PTY_H
+#if !defined(HAVE_PTY_H) && !defined(HAVE_LIBUTIL_H)
 /* openpty: Use /dev/ptmx and Unix98 if we have it. */
 int
 openpty(int *amaster, int *aslave, char *name, struct termios *termp,
@@ -966,4 +966,4 @@ forkpty(int *amaster, char *name, struct termios *termp, struct winsize *winp)
 		return pid;
 	}
 }
-#endif				/* !HAVE_PTY_H */
+#endif				/* !HAVE_PTY_H && !HAVE_LIBUTIL_H */
