@@ -137,12 +137,19 @@ for name, key in (
     check("detaches with Ctrl-\\ (%s)" % name, b"detached after" in out, out)
     c.close()
 
-c = Client("attach", "keys")
-c.ready(b"ready")
-c.out = b""
-c.send(b"\033[27;5")
-time.sleep(0.02)
-c.send(b";92~")
+# atch waits 50 ms for the rest. A busy machine may pause this test for longer
+# than that, which says nothing about atch, so try again if it does.
+for _ in range(20):
+    c = Client("attach", "keys")
+    c.ready(b"ready")
+    c.out = b""
+    sent = time.monotonic()
+    c.send(b"\033[27;5")
+    time.sleep(0.01)
+    c.send(b";92~")
+    if time.monotonic() - sent < 0.045:
+        break
+    c.close()
 out = c.read(b"detached after")
 check("detaches when the key arrives in pieces", b"detached after" in out, out)
 c.close()
