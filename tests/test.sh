@@ -1172,7 +1172,7 @@ PPID_SOCK="$HOME/.cache/atch/ppid-live"
 # PID 1 is the root, not our direct ancestor in the process hierarchy
 # (our shell's ppid is the test runner, not init).
 # Actually we need a PID that is NOT in our ancestry. PID of a sleep process works.
-DEAD_PID_PROC=$(sh -c 'sleep 60 & echo $!')
+DEAD_PID_PROC=$(sh -c 'sleep 60 >/dev/null 2>&1 & echo $!')
 sleep 0.05
 kill "$DEAD_PID_PROC" 2>/dev/null
 wait "$DEAD_PID_PROC" 2>/dev/null
@@ -1216,6 +1216,165 @@ run "$ATCH" attach ghost
 assert_exit "ghost: strict attach to exited session → exit 1" 1 "$rc"
 assert_not_contains "ghost: attach does not replay log" "ghost-marker" "$out"
 rm -f "$HOME/.cache/atch/ghost.log"
+
+# ── session lifecycle regressions ────────────────────────────────────────────
+
+wait_gone() {
+    local i=0
+    while [ $i -lt 40 ]; do
+        [ ! -e "$HOME/.cache/atch/$1" ] && return 0
+        sleep 0.05
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# A command that cannot be executed must not leave a socket behind, whichever
+# of the master's own exit and its parent's SIGTERM comes first.
+i=0
+while [ $i -lt 40 ]; do
+    "$ATCH" start "badcmd-$i" /no/such/command >/dev/null 2>&1
+    i=$((i + 1))
+done
+sleep 0.3
+assert_eq "start: failed commands leave no stale sessions" "0" \
+    "$("$ATCH" list | grep -c badcmd)"
+
+# A job in its own process group must not shield the session from kill -f.
+"$ATCH" start kill-job sh -c 'set -m; sleep 999; sleep 999'
+sleep 0.2
+run "$ATCH" kill -f kill-job
+assert_exit "kill -f: session with a foreground job → exit 0" 0 "$rc"
+wait_gone kill-job
+assert_exit "kill -f: session with a foreground job is gone" 0 "$?"
+
+# Killing a session from inside it must take the session down, not just atch.
+"$ATCH" start kill-self sh -c "set -m; sleep 0.2; '$ATCH' kill -f kill-self; sleep 999"
+sleep 0.2
+wait_gone kill-self
+assert_exit "kill -f: from inside the session, session is gone" 0 "$?"
+
+# A -> B -> A: inside B (innermost), A must stay blocked although only B's
+# shell can be verified by PID.
+"$ATCH" start chain-a sleep 999
+"$ATCH" start chain-b sleep 999
+wait_socket chain-a
+wait_socket chain-b
+CHAIN="$HOME/.cache/atch/chain-a:$HOME/.cache/atch/chain-b"
+printf "%d\n" "$$" > "$HOME/.cache/atch/chain-b.ppid"
+run env ATCH_SESSION="$CHAIN" "$ATCH" attach chain-a
+assert_contains "ancestry: outer session blocked from nested one" "from within itself" "$out"
+printf "999999\n" > "$HOME/.cache/atch/chain-b.ppid"
+run env ATCH_SESSION="$CHAIN" "$ATCH" attach chain-a
+assert_not_contains "ancestry: leaked chain does not block" "from within itself" "$out"
+tidy chain-a
+tidy chain-b
+
+# rm cleans up everything a crashed master leaves behind.
+"$ATCH" run rm-ppid sleep 999 >/dev/null 2>&1 &
+RM_PID=$!
+wait_socket rm-ppid
+sleep 0.1
+kill -9 "$RM_PID" 2>/dev/null
+wait "$RM_PID" 2>/dev/null
+"$ATCH" rm rm-ppid >/dev/null 2>&1
+assert_eq "rm: stale session leaves no files" "" "$(ls "$HOME/.cache/atch" | grep rm-ppid)"
+
+# clear on a running session: later output starts at the top of the file.
+"$ATCH" start clear-live sh -c 'echo before; sleep 0.6; echo after; sleep 999'
+sleep 0.2
+"$ATCH" clear clear-live >/dev/null
+sleep 0.8
+assert_eq "clear: running session's log holds only later output" "after" \
+    "$(tr -d '\r\n' < "$HOME/.cache/atch/clear-live.log" | tr '\000' '@')"
+tidy clear-live
+
+# tail -f follows the log across rotations: no gap, no repeat.
+"$ATCH" -C 8k start tail-rot sh -c \
+    'i=0; while [ $i -lt 1500 ]; do i=$((i+1)); echo "n $i"; [ $((i % 50)) = 0 ] && sleep 0.05; done; sleep 999'
+"$ATCH" tail -n 100000 -f tail-rot > "$TESTDIR/tail-rot" &
+TAIL_PID=$!
+i=0
+while [ $i -lt 100 ] && ! grep -q '^n 1500' "$TESTDIR/tail-rot"; do sleep 0.1; i=$((i + 1)); done
+kill "$TAIL_PID" 2>/dev/null
+wait "$TAIL_PID" 2>/dev/null
+tidy tail-rot
+assert_eq "tail -f: every line exactly once across rotations" "ok" "$(tr -d '\r' < "$TESTDIR/tail-rot" |
+    awk '$1 == "n" { if (seen && $2 != prev + 1) bad = 1; prev = $2; seen = 1 }
+         END { print (!bad && prev == 1500) ? "ok" : "last=" prev " bad=" bad }')"
+
+# tail -f ends once its reader has gone away.
+"$ATCH" start tail-pipe sh -c 'while :; do echo x; sleep 0.05; done'
+sleep 0.2
+mkfifo "$TESTDIR/tail.fifo"
+"$ATCH" tail -f tail-pipe > "$TESTDIR/tail.fifo" 2>/dev/null &
+TAIL_PID=$!
+head -n 1 < "$TESTDIR/tail.fifo" >/dev/null
+sleep 0.8
+kill -9 "$TAIL_PID" 2>/dev/null
+assert_exit "tail -f: exits when the pipe closes" 1 "$?"
+wait "$TAIL_PID" 2>/dev/null
+tidy tail-pipe
+
+if command -v python3 >/dev/null 2>&1; then
+    # The [attached] mark is already clear when the detaching client exits.
+    "$ATCH" start detach-sync cat
+    wait_socket detach-sync
+    out=$(python3 - "$ATCH" "$HOME/.cache/atch/detach-sync" << 'PYEOF'
+import os, pty, select, sys, time
+atch, sock = sys.argv[1:]
+stale = 0
+for _ in range(15):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(atch, [atch, "attach", "detach-sync"])
+    end = time.time() + 2
+    while not os.stat(sock).st_mode & 0o100 and time.time() < end:
+        if select.select([fd], [], [], 0.005)[0]:
+            os.read(fd, 4096)
+    os.write(fd, b"\x1c")
+    try:
+        while os.read(fd, 4096):
+            pass
+    except OSError:
+        pass
+    os.waitpid(pid, 0)
+    stale += bool(os.stat(sock).st_mode & 0o100)
+    os.close(fd)
+print(stale)
+PYEOF
+)
+    assert_eq "detach: never [attached] once the client has exited" 0 "$out"
+    tidy detach-sync
+
+    # More clients than select() can track must not take the session down.
+    if (ulimit -n 3000) 2>/dev/null; then
+        (ulimit -n 3000; "$ATCH" start many-clients sleep 999)
+        wait_socket many-clients
+        out=$(ulimit -n 3000; python3 - "$HOME/.cache/atch/many-clients" << 'PYEOF'
+import socket, sys, time
+conns = []
+for i in range(1200):
+    s = socket.socket(socket.AF_UNIX)
+    for _ in range(100):
+        try:
+            s.connect(sys.argv[1])
+            break
+        except (BlockingIOError, ConnectionRefusedError):
+            time.sleep(0.01)
+    else:
+        sys.exit("refused after %d" % i)
+    conns.append(s)
+print("ok")
+PYEOF
+)
+        assert_eq "clients: 1200 connections accepted or dropped" "ok" "$out"
+        sleep 0.2
+        run "$ATCH" list
+        assert_contains "clients: session survives" "many-clients" "$out"
+        tidy many-clients
+    fi
+fi
 
 # ── summary ──────────────────────────────────────────────────────────────────
 
