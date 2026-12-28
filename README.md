@@ -91,10 +91,26 @@ sudo mv atch /usr/local/bin/
 rm -f atch.tgz
 ```
 
-The archive also contains the manual page (`atch.1`) and the
+### macOS
+
+The release binary runs on Apple silicon and Intel, with macOS 11 or later:
+
+```sh
+curl -Lo atch.tgz https://github.com/mobydeck/atch/releases/latest/download/atch-macos-universal.tgz
+tar -xzf atch.tgz atch
+sudo mkdir -p /usr/local/bin
+sudo mv atch /usr/local/bin/
+rm -f atch.tgz
+```
+
+It is not notarized by Apple. If you download it with a browser instead of `curl`,
+macOS refuses to run it until you allow it with
+`xattr -d com.apple.quarantine atch`.
+
+The Linux and macOS archives also contain the manual page (`atch.1`) and the
 [shell completion](#shell-completion).
 
-### macOS, or from source
+### From source
 
 ```sh
 git clone https://github.com/mobydeck/atch.git

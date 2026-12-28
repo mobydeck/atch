@@ -87,6 +87,28 @@ test: build-docker
 .PHONY: release
 release: man $(archs)
 
+# One binary for Apple silicon and Intel. This needs the Xcode command line tools,
+# so releases can only be built on macOS.
+MACOS_VERSION_MIN = 11.0
+
+.PHONY: macos
+macos:
+	mkdir -p release/macos
+	cc $(CFLAGS) -g0 -arch arm64 -arch x86_64 \
+		-mmacosx-version-min=$(MACOS_VERSION_MIN) \
+		-o release/macos/atch $(LDFLAGS) $(SRC) $(LIBS)
+	strip release/macos/atch
+	codesign --force --sign - release/macos/atch
+
+ifeq ($(UNAME_S),Darwin)
+release: release-macos
+endif
+
+.PHONY: release-macos
+release-macos: man macos
+	export COPYFILE_DISABLE=true; \
+	tar --no-xattrs -czf ./release/atch-macos-universal.tgz README.md LICENSE atch.1 completions/atch.bash -C ./release/macos atch
+
 $(archs):
 	mkdir -p release
 	$(MAKE) build-docker arch=$@ VERSION=$(VERSION)

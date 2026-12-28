@@ -9,6 +9,9 @@ release version:
     [[ $version =~ ^[0-9]+(\.[0-9]+)+[a-z]?$ ]] ||
         die "'$version' does not look like a version (expected e.g. 0.6 or 0.3a)"
 
+    # Linux binaries are built in a container, but there is none for macOS.
+    [ "$(uname -s)" = Darwin ] || die "the macOS binary can only be built on macOS"
+
     # The tag has to point at published code that matches what we build.
     [ "$(git branch --show-current)" = main ] || die "not on the main branch"
     [ -z "$(git status --porcelain)" ] || die "there are uncommitted changes"
@@ -36,4 +39,5 @@ release version:
 
     gh release create "$version" --draft --title "$version" \
         --verify-tag --generate-notes \
-        release/atch-linux-amd64.tgz release/atch-linux-arm64.tgz
+        release/atch-linux-amd64.tgz release/atch-linux-arm64.tgz \
+        release/atch-macos-universal.tgz
