@@ -803,7 +803,9 @@ int kill_main(int force)
 	for (i = 0; i < 50; i++) {
 		usleep(100000);
 		if (session_gone()) {
-			printf("%s: session '%s' stopped\n", progname, name);
+			if (!quiet)
+				printf("%s: session '%s' stopped\n",
+				       progname, name);
 			return 0;
 		}
 	}
@@ -814,7 +816,9 @@ int kill_main(int force)
 	for (i = 0; i < 20; i++) {
 		usleep(100000);
 		if (session_gone()) {
-			printf("%s: session '%s' killed\n", progname, name);
+			if (!quiet)
+				printf("%s: session '%s' killed\n",
+				       progname, name);
 			return 0;
 		}
 	}

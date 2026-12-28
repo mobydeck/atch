@@ -153,7 +153,7 @@ accept only their own flags after the command name.
 | `-r <method>` | Redraw method on attach: `none`, `ctrl_l`, or `winch` (default). |
 | `-R <method>` | Clear method on attach: `none` or `move`. `move` resets the terminal after the history has been replayed, so the replayed output is wiped from the screen. |
 | `-z` | Disable suspend-key (`^Z`) processing (pass it to the program instead). |
-| `-q` | Suppress informational messages. `kill` without `-f` still reports the result. |
+| `-q` | Suppress informational messages. |
 | `-t` | Disable VT100 assumptions. |
 | `-C <size>` | Set the on-disk log cap for the session being created. Accepts a bare number (bytes), or a number with `k`/`K` (KiB) or `m`/`M` (MiB) suffix. `0` disables the log entirely. Default: `1m`. |
 
