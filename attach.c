@@ -293,6 +293,28 @@ static RETSIGTYPE win_change(ATTRIBUTE_UNUSED int sig)
 	win_changed = 1;
 }
 
+/* Half-close the connection and discard output until the master hangs up, so
+** that it has processed everything we sent (notably MSG_DETACH, which clears
+** the [attached] mark) by the time we exit. Gives up after one second. */
+static void wait_for_hangup(int s)
+{
+	unsigned char buf[BUFSIZE];
+	struct timeval tv;
+	fd_set readfds;
+	time_t start = time(NULL);
+
+	shutdown(s, SHUT_WR);
+	while (time(NULL) - start <= 1) {
+		FD_ZERO(&readfds);
+		FD_SET(s, &readfds);
+		tv.tv_sec = 1;
+		tv.tv_usec = 0;
+		if (select(s + 1, &readfds, NULL, NULL, &tv) <= 0 ||
+		    read(s, buf, sizeof(buf)) <= 0)
+			return;
+	}
+}
+
 /* Handles input from the keyboard. */
 static void process_kbd(int s, struct packet *pkt)
 {
@@ -331,6 +353,7 @@ static void process_kbd(int s, struct packet *pkt)
 		 * `atch list` reading the stale S_IXUSR bit. */
 		pkt->type = MSG_DETACH;
 		write_packet_or_fail(s, pkt);
+		wait_for_hangup(s);
 		printf("%s[%s: session '%s' detached after %s]\r\n",
 		       clear_csi_data(), progname, session_shortname(), age);
 		exit(0);
