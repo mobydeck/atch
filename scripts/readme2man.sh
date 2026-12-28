@@ -8,6 +8,7 @@
 #   # atch                    -> NAME description + DESCRIPTION body
 #   ## Features               -> DESCRIPTION subsection
 #   ## Building               -> dropped
+#   ## Shell completion       -> dropped
 #   ## Usage                  -> SYNOPSIS
 #   ## Commands               -> COMMANDS
 #   ## Options                -> OPTIONS
@@ -107,9 +108,13 @@ cat <<'EOF'
 
 **ATCH_SESSION**
 :   Set inside each session to a colon-separated chain of socket paths,
-    outermost session first. Used by **atch current** and **atch clear** to find
-    the current session, and to prevent direct and indirect recursive attach
+    outermost session first. Used by **atch current**, **atch clear** and
+    **atch rename** to find the current session, and to prevent direct and indirect recursive attach
     (e.g. A → B → A).
+
+**ATCH_SESSION_DIR**
+:   Directory for session sockets and log files, instead of **~/.cache/atch**.
+    Must be an absolute path without colons.
 
 **SHELL**
 :   Default command when none is given on the command line.
@@ -126,7 +131,7 @@ cat <<'EOF'
 :   Default directory for session sockets and log files. Created automatically.
     Must be owned by the user with mode 0700.
 
-**/tmp/.atch-**_UID_**/**
+**/tmp/.atch-\<uid\>/**
 :   Fallback directory when no usable home directory is found.
 
 _SOCKET_**.log**
@@ -135,8 +140,9 @@ _SOCKET_**.log**
     running, has exited, crashed, or the machine has been rebooted.
 
 _SOCKET_**.ppid**
-:   Process ID of the session's program, used to detect self-attach. Removed
-    when the session ends.
+:   Process ID of the session's program and the path the session was started
+    with, used to detect self-attach and to find renamed sessions. Removed when
+    the session ends.
 
 EOF
 
