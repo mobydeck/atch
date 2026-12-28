@@ -123,6 +123,7 @@ enum
 	CLEAR_UNSPEC	= 0,
 	CLEAR_NONE	= 1,
 	CLEAR_MOVE	= 2,
+	CLEAR_SCROLLBACK = 3,
 };
 
 /* The client to master protocol. */
@@ -154,6 +155,46 @@ extern const char *session_envvar;
 
 void write_buf_or_fail(int fd, const void *buf, size_t count);
 void write_packet_or_fail(int fd, const struct packet *pkt);
+
+/* Terminal state tracking, see term.c */
+#define TERM_KBD_MAX 8
+#define TERM_SEQ_MAX 256
+/* Room for a held sequence plus the longest restore or reset string. */
+#define TERM_EXTRA 1024
+
+struct term_kbd {
+	unsigned char depth;
+	unsigned char flags[TERM_KBD_MAX + 1];
+};
+
+/* All zero means default settings. */
+struct term_state {
+	unsigned modes;		/* bit set: modes[] entry is not at its default */
+	unsigned char keypad;
+	unsigned char modkeys;	/* xterm's modifyOtherKeys */
+	unsigned char cursor;	/* cursor style */
+	struct term_kbd kbd[2];	/* main and alternate screen */
+};
+
+/* Start with all zeros. */
+struct term_parser {
+	struct term_state st;
+	int state;
+	unsigned char seq[TERM_SEQ_MAX];	/* the sequence being read */
+	size_t len;
+	unsigned char over;	/* it did not fit in seq */
+	unsigned char sent;	/* it is being copied out as it arrives */
+	unsigned char drop;	/* it is being left out */
+	unsigned char *out;
+};
+
+size_t term_feed(struct term_parser *p, const unsigned char *buf, size_t n,
+		 unsigned char *out);
+size_t term_flush(struct term_parser *p, unsigned char *out);
+size_t term_skip(struct term_parser *p, const unsigned char *buf, size_t n);
+void term_scan(struct term_parser *p, int fd, off_t n);
+size_t term_restore(const struct term_parser *p, unsigned char *out);
+size_t term_reset(struct term_parser *p, unsigned char *out);
 
 void get_session_dir(char *buf, size_t size);
 int socket_with_chdir(char *path, int (*fn)(char *));

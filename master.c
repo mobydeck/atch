@@ -48,9 +48,10 @@ struct client {
 	int fd;
 	/* Whether or not the client is attached. */
 	int attached;
-	/* Scrollback replay state: physical ring index and bytes remaining. */
-	size_t replay_head;
-	size_t replay_remaining;
+	/* Scrollback being replayed: a copy, and how much of it was sent. */
+	unsigned char *replay;
+	size_t replay_pos;
+	size_t replay_len;
 };
 
 /* The list of connected clients. */
@@ -60,7 +61,7 @@ static struct pty the_pty;
 
 /* Persistent session log */
 static int log_fd = -1;
-static size_t log_written;
+static size_t log_size;
 static time_t master_start_time;
 size_t log_max_size = LOG_MAX_SIZE;
 
@@ -68,46 +69,77 @@ size_t log_max_size = LOG_MAX_SIZE;
 static unsigned char scrollback_buf[SCROLLBACK_SIZE];
 static size_t scrollback_head;	/* physical index of the oldest byte */
 static size_t scrollback_len;	/* number of valid bytes, 0..SCROLLBACK_SIZE */
+/* Follows the output that is no longer in the ring, so that a replay can start
+** with the terminal modes it had set. */
+static struct term_parser scrollback_past;
 
-/*
-** Trim log_fd to its last LOG_MAX_SIZE bytes, then seek to the end.
-** Called at startup and whenever log_written reaches LOG_MAX_SIZE.
-*/
-static void rotate_log(void)
+/* Append to the log. Logging ends for good if that fails. */
+static void write_log(const void *buf, size_t len)
 {
-	off_t size;
-	char *buf;
-	ssize_t n;
-
 	if (log_fd < 0)
 		return;
-
-	size = lseek(log_fd, 0, SEEK_END);
-	if (size > (off_t) log_max_size) {
-		buf = malloc(log_max_size);
-		if (buf) {
-			lseek(log_fd, size - (off_t) log_max_size, SEEK_SET);
-			n = read(log_fd, buf, log_max_size);
-			if (n > 0) {
-				ftruncate(log_fd, 0);
-				lseek(log_fd, 0, SEEK_SET);
-				if (write(log_fd, buf, (size_t)n) < 0) {
-					close(log_fd);
-					log_fd = -1;
-					free(buf);
-					return;
-				}
-			}
-			free(buf);
-		}
+	if (write(log_fd, buf, len) < 0) {
+		close(log_fd);
+		log_fd = -1;
+		return;
 	}
-	if (log_fd >= 0)
-		lseek(log_fd, 0, SEEK_END);
+	log_size += len;
 }
 
 /*
-** Open (or create) the session log, trimming it to LOG_MAX_SIZE if it has
-** grown larger. Returns the fd positioned at the end, ready for appending.
+** If the log has outgrown its cap, drop the oldest output. Leaves some room
+** so that this is not needed again on the next write. The log then starts by
+** restoring the terminal modes that were set in the dropped part.
+*/
+static void trim_log(void)
+{
+	size_t keep = log_max_size - log_max_size / 4, n;
+	struct term_parser past = { 0 };
+	unsigned char modes[TERM_EXTRA];
+	unsigned char *buf;
+	ssize_t len;
+	off_t size;
+
+	if (log_fd < 0)
+		return;
+	/* 'atch clear' may have truncated it. */
+	size = lseek(log_fd, 0, SEEK_END);
+	log_size = size > 0 ? (size_t)size : 0;
+	if (log_size <= log_max_size)
+		return;
+
+	buf = malloc(keep ? keep : 1);
+	if (!buf)
+		return;
+	len = pread(log_fd, buf, keep, size - (off_t)keep);
+	if (len >= 0) {
+		term_scan(&past, log_fd, size - (off_t)keep);
+		n = term_skip(&past, buf, (size_t)len);
+		if (ftruncate(log_fd, 0) == 0) {
+			log_size = 0;
+			write_log(modes, term_restore(&past, modes));
+			write_log(buf + n, (size_t)len - n);
+		}
+	}
+	free(buf);
+}
+
+/* A program that crashed, or was killed along with its session, leaves modes
+** set. Have the log undo them, so they do not affect what follows. */
+static void log_reset_modes(void)
+{
+	struct term_parser past = { 0 };
+	unsigned char modes[TERM_EXTRA];
+
+	if (log_fd < 0)
+		return;
+	term_scan(&past, log_fd, lseek(log_fd, 0, SEEK_END));
+	write_log(modes, term_reset(&past, modes));
+}
+
+/*
+** Open (or create) the session log, trimming it if it is over its cap.
+** Returns the fd, ready for appending.
 */
 static int open_log(const char *path)
 {
@@ -124,7 +156,8 @@ static int open_log(const char *path)
 		return -1;
 
 	log_fd = fd;
-	rotate_log();
+	trim_log();
+	log_reset_modes();
 	return log_fd;
 }
 
@@ -163,8 +196,10 @@ static void cleanup_session(void)
 		snprintf(marker, sizeof(marker),
 			 "\r\n[%s: session '%s' ended after %s]\r\n", progname,
 			 session_shortname(), agebuf);
-		write(log_fd, marker, strlen(marker));
-		close(log_fd);
+		log_reset_modes();
+		write_log(marker, strlen(marker));
+		if (log_fd >= 0)
+			close(log_fd);
 		log_fd = -1;
 	}
 	unlink(sockname);
@@ -384,37 +419,41 @@ static void scrollback_append(const unsigned char *buf, size_t len)
 {
 	size_t i;
 
-	if (len == 0)
-		return;
-	if (len >= SCROLLBACK_SIZE) {
-		buf += len - SCROLLBACK_SIZE;
-		len = SCROLLBACK_SIZE;
-	}
 	for (i = 0; i < len; i++) {
 		size_t wp =
 		    (scrollback_head + scrollback_len) & (SCROLLBACK_SIZE - 1);
-		scrollback_buf[wp] = buf[i];
 		if (scrollback_len < SCROLLBACK_SIZE) {
 			scrollback_len++;
 		} else {
+			term_feed(&scrollback_past, &scrollback_buf[wp], 1,
+				  NULL);
 			scrollback_head =
 			    (scrollback_head + 1) & (SCROLLBACK_SIZE - 1);
 		}
+		scrollback_buf[wp] = buf[i];
 	}
+}
+
+/* Close the connection to a client and forget about it. */
+static void drop_client(struct client *p)
+{
+	close(p->fd);
+	if (p->next)
+		p->next->pprev = p->pprev;
+	*(p->pprev) = p->next;
+	free(p->replay);
+	free(p);
 }
 
 /* Drain pending scrollback data to client p's non-blocking socket.
 ** Sets p->attached = 1 when replay is complete. */
 static void replay_drain(struct client *p)
 {
-	while (p->replay_remaining > 0) {
-		size_t contiguous = SCROLLBACK_SIZE - p->replay_head;
+	while (p->replay_pos < p->replay_len) {
 		ssize_t n;
 
-		if (contiguous > p->replay_remaining)
-			contiguous = p->replay_remaining;
-
-		n = write(p->fd, scrollback_buf + p->replay_head, contiguous);
+		n = write(p->fd, p->replay + p->replay_pos,
+			  p->replay_len - p->replay_pos);
 
 		if (n < 0) {
 			if (errno == EINTR)
@@ -422,17 +461,14 @@ static void replay_drain(struct client *p)
 			if (errno == EAGAIN)
 				return;
 			/* Write error: remove this client */
-			close(p->fd);
-			if (p->next)
-				p->next->pprev = p->pprev;
-			*(p->pprev) = p->next;
-			free(p);
+			drop_client(p);
 			return;
 		}
-		p->replay_head =
-		    (p->replay_head + (size_t)n) & (SCROLLBACK_SIZE - 1);
-		p->replay_remaining -= (size_t)n;
+		p->replay_pos += (size_t)n;
 	}
+	free(p->replay);
+	p->replay = NULL;
+	p->replay_pos = p->replay_len = 0;
 	p->attached = 1;
 }
 
@@ -440,13 +476,34 @@ static void replay_drain(struct client *p)
 ** Called from the MSG_ATTACH handler in client_activity. */
 static void replay_start(struct client *p)
 {
-	if (scrollback_len == 0) {
-		p->replay_remaining = 0;
-		p->attached = 1;
-		return;
+	struct term_parser past = scrollback_past, filter = { 0 };
+	unsigned char modes[TERM_EXTRA], *ring, *out;
+	size_t first = SCROLLBACK_SIZE - scrollback_head, n, skip;
+
+	free(p->replay);
+	p->replay = NULL;
+	p->replay_pos = p->replay_len = 0;
+
+	ring = malloc(SCROLLBACK_SIZE);
+	/* modes, ring and a final flush */
+	out = malloc(SCROLLBACK_SIZE + 3 * TERM_EXTRA);
+	if (ring && out) {
+		if (first > scrollback_len)
+			first = scrollback_len;
+		memcpy(ring, scrollback_buf + scrollback_head, first);
+		memcpy(ring + first, scrollback_buf, scrollback_len - first);
+
+		skip = term_skip(&past, ring, scrollback_len);
+		n = term_feed(&filter, modes, term_restore(&past, modes), out);
+		n += term_feed(&filter, ring + skip, scrollback_len - skip,
+			       out + n);
+		n += term_flush(&filter, out + n);
+		p->replay = out;
+		p->replay_len = n;
+		out = NULL;
 	}
-	p->replay_head = scrollback_head;
-	p->replay_remaining = scrollback_len;
+	free(ring);
+	free(out);
 	replay_drain(p);
 }
 
@@ -474,19 +531,9 @@ static void pty_activity(int s)
 		exit(1);
 	}
 	scrollback_append(buf, (size_t)len);
-	if (log_fd >= 0) {
-		if (write(log_fd, buf, (size_t)len) < 0) {
-			close(log_fd);
-			log_fd = -1;
-		}
-	}
-	if (log_fd >= 0) {
-		log_written += (size_t)len;
-		if (log_written >= log_max_size) {
-			rotate_log();
-			log_written = 0;
-		}
-	}
+	write_log(buf, (size_t)len);
+	if (log_size > log_max_size)
+		trim_log();
 #ifdef BROKEN_MASTER
 	/* Get the current terminal settings. */
 	if (tcgetattr(the_pty.slave, &the_pty.term) < 0)
@@ -542,11 +589,7 @@ static void pty_activity(int s)
 			nclients++;
 		} else if (errno != EAGAIN) {
 			/* Write error: drop this client */
-			close(p->fd);
-			if (next)
-				next->pprev = p->pprev;
-			*(p->pprev) = next;
-			free(p);
+			drop_client(p);
 		}
 	}
 
@@ -579,8 +622,8 @@ static void control_activity(int s)
 	}
 	p->fd = fd;
 	p->attached = 0;
-	p->replay_head = 0;
-	p->replay_remaining = 0;
+	p->replay = NULL;
+	p->replay_pos = p->replay_len = 0;
 	p->pprev = &clients;
 	p->next = *(p->pprev);
 	if (p->next)
@@ -601,11 +644,7 @@ static void client_activity(struct client *p)
 
 	/* Close the client on an error. */
 	if (len != sizeof(struct packet)) {
-		close(p->fd);
-		if (p->next)
-			p->next->pprev = p->pprev;
-		*(p->pprev) = p->next;
-		free(p);
+		drop_client(p);
 		return;
 	}
 
@@ -762,7 +801,7 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 			if (p->attached)
 				new_has_attached_client = 1;
 
-			if (p->replay_remaining > 0) {
+			if (p->replay) {
 				FD_SET(p->fd, &writefds);
 				if (p->fd > highest_fd)
 					highest_fd = p->fd;
@@ -794,8 +833,7 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 		/* Drain pending scrollback replay for writable clients. */
 		for (p = clients; p; p = next) {
 			next = p->next;
-			if (p->replay_remaining > 0
-			    && FD_ISSET(p->fd, &writefds))
+			if (p->replay && FD_ISSET(p->fd, &writefds))
 				replay_drain(p);
 		}
 		/* pty activity? */

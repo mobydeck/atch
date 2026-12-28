@@ -139,6 +139,20 @@ static volatile sig_atomic_t die_signal;
 /* Socket creation time, used to compute session age in messages. */
 time_t session_start;
 
+/* What we have sent to the user's terminal. */
+static struct term_parser term;
+
+/* Undo the modes the session has set on the user's terminal. */
+static void leave_modes(void)
+{
+	unsigned char buf[TERM_EXTRA];
+	size_t n = term_reset(&term, buf);
+
+	if (!no_ansiterm)
+		fwrite(buf, 1, n, stdout);
+	fflush(stdout);
+}
+
 char const *clear_csi_data(void)
 {
 	if (no_ansiterm || clear_method == CLEAR_NONE ||
@@ -148,12 +162,23 @@ char const *clear_csi_data(void)
 	return "\033[999H\r\n";
 }
 
+/* Tell the user how the attachment ended, on a terminal in its usual state. */
+static void session_message(const char *what)
+{
+	char age[32];
+
+	session_age(age, sizeof(age));
+	leave_modes();
+	printf("%s[%s: session '%s' %s after %s]\r\n", clear_csi_data(),
+	       progname, session_shortname(), what, age);
+}
+
 /* Exit promptly once the main thread notices a fatal signal.
  * If terminal output itself is wedged, skip stdio entirely. */
 static void exit_for_deferred_signal(int can_print)
 {
 	int sig = die_signal;
-	char age[32];
+	char what[64];
 
 	if (!sig)
 		return;
@@ -161,13 +186,12 @@ static void exit_for_deferred_signal(int can_print)
 		tcsetattr(0, TCSANOW, &orig_term);
 		_exit(1);
 	}
-	session_age(age, sizeof(age));
-	if (sig == SIGHUP || sig == SIGINT)
-		printf("%s[%s: session '%s' detached after %s]\r\n",
-		       clear_csi_data(), progname, session_shortname(), age);
-	else
-		printf("%s[%s: session '%s' got signal %d - exiting after %s]\r\n",
-		       clear_csi_data(), progname, session_shortname(), sig, age);
+	if (sig == SIGHUP || sig == SIGINT) {
+		session_message("detached");
+	} else {
+		snprintf(what, sizeof(what), "got signal %d - exiting", sig);
+		session_message(what);
+	}
 	exit(1);
 }
 
@@ -200,17 +224,11 @@ void write_buf_or_fail(int fd, const void *buf, size_t count)
 {
 	if (write_all(fd, buf, count) < 0) {
 		exit_for_deferred_signal(fd != 1);
-		if (session_start) {
-			char age[32];
-			session_age(age, sizeof(age));
-			printf
-			    ("%s[%s: session '%s' write failed after %s]\r\n",
-			     clear_csi_data(), progname,
-			     session_shortname(), age);
-		} else {
+		if (session_start)
+			session_message("write failed");
+		else
 			printf("%s[%s: write failed]\r\n",
 			       clear_csi_data(), progname);
-		}
 		exit(1);
 	}
 }
@@ -218,26 +236,13 @@ void write_buf_or_fail(int fd, const void *buf, size_t count)
 /* Write pkt to fd. Exit on failure. */
 void write_packet_or_fail(int fd, const struct packet *pkt)
 {
-	if (write_all(fd, pkt, sizeof(struct packet)) < 0) {
-		exit_for_deferred_signal(fd != 1);
-		if (session_start) {
-			char age[32];
-			session_age(age, sizeof(age));
-			printf
-			    ("%s[%s: session '%s' write failed after %s]\r\n",
-			     clear_csi_data(), progname,
-			     session_shortname(), age);
-		} else {
-			printf("%s[%s: write failed]\r\n",
-			       clear_csi_data(), progname);
-		}
-		exit(1);
-	}
+	write_buf_or_fail(fd, pkt, sizeof(struct packet));
 }
 
 /* Restores the original terminal settings. */
 static void restore_term(void)
 {
+	leave_modes();
 	tcsetattr(0, TCSADRAIN, &orig_term);
 	if (!no_ansiterm) {
 		printf("\033[0m\033[?25h");
@@ -336,18 +341,117 @@ static void wait_for_hangup(int s)
 	}
 }
 
-/* Handles input from the keyboard. */
-static void process_kbd(int s, struct packet *pkt)
+/* Read "number:number;number:..." up to the final byte of a key report. */
+static int parse_key(const unsigned char *buf, size_t len, int v[3][3],
+		     int *fields)
 {
+	int f = 0, sub = 0;
+	size_t i;
+
+	memset(v, 0, 9 * sizeof(int));
+	if (len < 4 || buf[0] != '\033' || buf[1] != '[')
+		return 0;
+	for (i = 2; i < len; i++) {
+		if (buf[i] >= '0' && buf[i] <= '9') {
+			if (f < 3 && sub < 3 && v[f][sub] < 10000000)
+				v[f][sub] = v[f][sub] * 10 + buf[i] - '0';
+		} else if (buf[i] == ':') {
+			sub++;
+		} else if (buf[i] == ';') {
+			f++;
+			sub = 0;
+		} else {
+			*fields = f + 1;
+			return buf[i];
+		}
+	}
+	return 0;
+}
+
+/* Does the input start with this key? Programs can switch the terminal to
+** protocols that report Ctrl-\ as ESC [ 92 ; 5 u (kitty) or
+** ESC [ 27 ; 5 ; 92 ~ (xterm) instead of as a control character. */
+static int is_key(const unsigned char *buf, size_t len, int key)
+{
+	int v[3][3], fields, final, code, shifted, mods, want;
+
+	if (key < 0)
+		return 0;
+	if (buf[0] == key)
+		return 1;
+	if (key > 127)
+		return 0;
+
+	final = parse_key(buf, len, v, &fields);
+	if (final == 'u') {
+		code = v[0][0];
+		shifted = v[0][1];
+		mods = v[1][0];
+		if (v[1][1] == 3)	/* key released */
+			return 0;
+	} else if (final == '~' && fields == 3 && v[0][0] == 27) {
+		code = v[2][0];
+		shifted = 0;
+		mods = v[1][0];
+	} else
+		return 0;
+
+	/* 1 + shift 1, alt 2, ctrl 4, ...; ignore caps lock and num lock */
+	mods = (mods ? mods - 1 : 0) & ~(64 | 128);
+	if (key >= 32)
+		return mods == 0 && code == key;
+	want = key + 64;
+	if (want >= 'A' && want <= 'Z')
+		return mods == 4 && (code == want || code == want + 32);
+	/* Shift may be needed to type the character at all. */
+	return (mods & ~1) == 4 && (code == want || shifted == want);
+}
+
+/* Read from the keyboard. Terminals send a key report in one go, but it can
+** arrive in pieces; wait a moment for the rest of one. */
+static ssize_t read_kbd(unsigned char *buf, size_t size)
+{
+	ssize_t len = read(0, buf, size), n, i;
+	struct timeval tv;
+	fd_set readfds;
+
+	while (len >= 2 && len < 32 && buf[0] == '\033' && buf[1] == '[') {
+		for (i = 2; i < len; i++)
+			if (buf[i] < '0' || buf[i] > ';')
+				return len;
+		FD_ZERO(&readfds);
+		FD_SET(0, &readfds);
+		tv.tv_sec = 0;
+		tv.tv_usec = 50000;
+		if (select(1, &readfds, NULL, NULL, &tv) <= 0)
+			break;
+		n = read(0, buf + len, size - (size_t)len);
+		if (n <= 0)
+			break;
+		len += n;
+	}
+	return len;
+}
+
+/* Handles input from the keyboard. */
+static void process_kbd(int s, const unsigned char *buf, size_t len)
+{
+	struct packet packet, *pkt = &packet;
+	size_t n;
+
+	memset(pkt, 0, sizeof(*pkt));
+
 	/* Suspend? */
-	if (!no_suspend && (pkt->u.buf[0] == cur_term.c_cc[VSUSP])) {
+	if (!no_suspend && is_key(buf, len, cur_term.c_cc[VSUSP])) {
 		/* Tell the master that we are suspending. */
 		pkt->type = MSG_DETACH;
 		write_packet_or_fail(s, pkt);
 
 		/* And suspend... */
+		leave_modes();
 		tcsetattr(0, TCSADRAIN, &orig_term);
 		printf("%s", clear_csi_data());
+		fflush(stdout);
 		kill(getpid(), SIGTSTP);
 		tcsetattr(0, TCSADRAIN, &cur_term);
 
@@ -364,9 +468,9 @@ static void process_kbd(int s, struct packet *pkt)
 		return;
 	}
 	/* Detach char? */
-	else if (pkt->u.buf[0] == detach_char) {
-		char age[32];
-		session_age(age, sizeof(age));
+	else if (is_key(buf, len, detach_char)) {
+		/* First, so that releasing the key is not reported. */
+		leave_modes();
 		/* Tell the master we are detaching so it clears S_IXUSR on
 		 * the socket immediately, before this process exits.
 		 * Without this, the master only learns about the detach when
@@ -375,16 +479,37 @@ static void process_kbd(int s, struct packet *pkt)
 		pkt->type = MSG_DETACH;
 		write_packet_or_fail(s, pkt);
 		wait_for_hangup(s);
-		printf("%s[%s: session '%s' detached after %s]\r\n",
-		       clear_csi_data(), progname, session_shortname(), age);
+		session_message("detached");
 		exit(0);
 	}
 	/* Just in case something pukes out. */
-	else if (pkt->u.buf[0] == '\f')
+	else if (buf[0] == '\f')
 		win_changed = 1;
 
 	/* Push it out */
-	write_packet_or_fail(s, pkt);
+	pkt->type = MSG_PUSH;
+	for (; len > 0; buf += n, len -= n) {
+		n = len < sizeof(pkt->u.buf) ? len : sizeof(pkt->u.buf);
+		memset(pkt->u.buf, 0, sizeof(pkt->u.buf));
+		memcpy(pkt->u.buf, buf, n);
+		pkt->len = n;
+		write_packet_or_fail(s, pkt);
+	}
+}
+
+/* Reset the terminal if asked to with -R. Called before anything is replayed,
+** once the attach can no longer be refused. */
+static void clear_terminal(void)
+{
+	static int done;
+
+	if (done || no_ansiterm ||
+	    (clear_method != CLEAR_MOVE && clear_method != CLEAR_SCROLLBACK))
+		return;
+	done = 1;
+	write_all(1, "\033c", 2);
+	if (clear_method == CLEAR_SCROLLBACK)
+		write_all(1, "\033[3J", 4);
 }
 
 /* Set to 1 once we have replayed the on-disk log, so attach_main
@@ -408,14 +533,21 @@ int replay_session_log(int saved_errno)
 	if (logfd < 0)
 		return 0;
 
+	clear_terminal();
 	{
-		unsigned char rbuf[BUFSIZE];
+		unsigned char rbuf[BUFSIZE], out[BUFSIZE + TERM_EXTRA];
 		ssize_t n;
 
 		while ((n = read(logfd, rbuf, sizeof(rbuf))) > 0)
-			write(1, rbuf, (size_t)n);
+			if (write_all(1, out, term_feed(&term, rbuf, (size_t)n,
+							out)) < 0)
+				break;
+		write_all(1, out, term_flush(&term, out));
 		close(logfd);
 	}
+	/* The program that set these modes is gone. */
+	if (saved_errno)
+		leave_modes();
 
 	/* Socket still on disk = killed/crashed; clean exit already wrote its
 	 * end marker into the log, so no extra message needed. */
@@ -516,6 +648,8 @@ int attach_main(int noerror)
 		return 1;
 	}
 
+	clear_terminal();
+
 	/* Replay the on-disk log so the user sees full session history.
 	 ** Skip if already replayed by the error path (exited-session case). */
 	int skip_ring = 0;
@@ -576,17 +710,14 @@ int attach_main(int noerror)
 	cur_term.c_cc[VTIME] = 0;
 	tcsetattr(0, TCSADRAIN, &cur_term);
 
-	/* Clear the screen on attach. Only do a full reset when explicitly
-	 ** requested (CLEAR_MOVE); default/unspec just emits a blank line so
-	 ** any preceding log replay remains visible.
-	 ** When log replay was done for a running session (skip_ring=1), skip
-	 ** the separator: the log ends at the exact pty cursor position, so
-	 ** the prompt is already visible and correctly placed. */
-	if (clear_method == CLEAR_MOVE && !no_ansiterm) {
-		write_buf_or_fail(1, "\033c", 2);
-	} else if (!quiet && !skip_ring) {
+	/* Separate the session from what is above it, unless the terminal was
+	 ** cleared. When log replay was done for a running session
+	 ** (skip_ring=1), skip the separator: the log ends at the exact pty
+	 ** cursor position, so the prompt is already visible and correctly
+	 ** placed. */
+	if (!quiet && !skip_ring && (no_ansiterm ||
+	    (clear_method != CLEAR_MOVE && clear_method != CLEAR_SCROLLBACK)))
 		write_buf_or_fail(1, "\r\n", 2);
-	}
 
 	/* Tell the master that we want to attach.
 	 ** pkt.len=1 means the client already loaded the log; master skips
@@ -617,12 +748,7 @@ int attach_main(int noerror)
 		exit_for_deferred_signal(1);
 
 		if (n < 0 && errno != EINTR && errno != EAGAIN) {
-			char age[32];
-			session_age(age, sizeof(age));
-			printf
-			    ("%s[%s: session '%s' select failed after %s]\r\n",
-			     clear_csi_data(), progname, session_shortname(),
-			     age);
+			session_message("select failed");
 			exit(1);
 		}
 
@@ -631,27 +757,17 @@ int attach_main(int noerror)
 			ssize_t len = read(s, buf, sizeof(buf));
 
 			if (len == 0) {
-				if (!quiet) {
-					char age[32];
-					session_age(age, sizeof(age));
-					printf
-					    ("%s[%s: session '%s' exited after %s]\r\n",
-					     clear_csi_data(), progname,
-					     session_shortname(), age);
-				}
+				if (!quiet)
+					session_message("exited");
 				exit(0);
 			} else if (len < 0) {
 				if (errno == EINTR)
 					continue;
-				char age[32];
-				session_age(age, sizeof(age));
-				printf
-				    ("%s[%s: session '%s' read error after %s]\r\n",
-				     clear_csi_data(), progname,
-				     session_shortname(), age);
+				session_message("read error");
 				exit(1);
 			}
 			/* Send the data to the terminal. */
+			term_feed(&term, buf, (size_t)len, NULL);
 			write_buf_or_fail(1, buf, len);
 			n--;
 		}
@@ -659,17 +775,14 @@ int attach_main(int noerror)
 		if (n > 0 && FD_ISSET(0, &readfds)) {
 			ssize_t len;
 
-			pkt.type = MSG_PUSH;
-			memset(pkt.u.buf, 0, sizeof(pkt.u.buf));
-			len = read(0, pkt.u.buf, sizeof(pkt.u.buf));
+			len = read_kbd(buf, sizeof(buf));
 
 			if (len < 0 && errno == EINTR)
 				continue;
 			if (len <= 0)
 				exit(1);
 
-			pkt.len = len;
-			process_kbd(s, &pkt);
+			process_kbd(s, buf, (size_t)len);
 			n--;
 		}
 

@@ -61,6 +61,20 @@ wait_socket() {
     return 1
 }
 
+# Add TAP lines printed by another test program to our own.
+# Usage: fold_tap <prefix> <output>
+fold_tap() {
+    local line
+    printf "%s\n" "$2" > "$TESTDIR/fold_tap"
+    while IFS= read -r line; do
+        case "$line" in
+            ok\ *)     ok "$1$(printf "%s\n" "$line" | sed 's/^ok [0-9 ]*- //')" ;;
+            not\ ok\ *) fail "$1$(printf "%s\n" "$line" | sed 's/^not ok [0-9 ]*- //')" ;;
+            "#"*)      printf "%s\n" "$line" ;;
+        esac
+    done < "$TESTDIR/fold_tap"
+}
+
 # Kill a named session and wait for its socket to vanish.
 tidy() { "$ATCH" kill "$1" >/dev/null 2>&1; sleep 0.05; }
 
@@ -928,24 +942,7 @@ if cc -o "$SIGNAL_HARNESS" "$TESTS_DIR/test_signal.c" -lutil 2>/dev/null; then
 
     sig_out=$("$SIGNAL_HARNESS" "$ATCH" sig-harness 2>&1)
 
-    # Fold harness results into main TAP stream (avoid subshell pipe)
-    sig_tmpfile="$TESTDIR/sig_out.txt"
-    echo "$sig_out" > "$sig_tmpfile"
-    while IFS= read -r line; do
-        case "$line" in
-            ok\ *)
-                desc=$(echo "$line" | sed 's/^ok [0-9]* - //')
-                ok "signal: $desc"
-                ;;
-            not\ ok\ *)
-                desc=$(echo "$line" | sed 's/^not ok [0-9]* - //')
-                fail "signal: $desc"
-                ;;
-            "#"*)
-                printf "%s\n" "$line"
-                ;;
-        esac
-    done < "$sig_tmpfile"
+    fold_tap "signal: " "$sig_out"
 
     tidy sig-harness
 else
@@ -1374,6 +1371,24 @@ PYEOF
         assert_contains "clients: session survives" "many-clients" "$out"
         tidy many-clients
     fi
+fi
+
+# ── terminal replay ──────────────────────────────────────────────────────────
+
+if cc -I"$TESTS_DIR/.." -o "$TESTDIR/test_term" "$TESTS_DIR/test_term.c" 2>/dev/null; then
+    out=$("$TESTDIR/test_term" 2>&1)
+    assert_exit "term: unit tests finished" 0 "$?"
+    fold_tap "" "$out"
+else
+    ok "term: SKIP — cc not available"
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+    out=$(python3 "$TESTS_DIR/test_replay.py" "$ATCH" 2>&1)
+    assert_exit "replay: tests finished" 0 "$?"
+    fold_tap "" "$out"
+else
+    ok "replay: SKIP — python3 not available"
 fi
 
 # ── summary ──────────────────────────────────────────────────────────────────

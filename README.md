@@ -32,8 +32,8 @@ from the same or a different terminal, and the program keeps running
 undisturbed.
 
 **Session history survives everything.** Everything written to the terminal
-is appended to a persistent log file on disk, which keeps at least the most
-recent 1 MB by default. When you open the session again — whether it is still
+is appended to a persistent log file on disk, which keeps up to 1 MB of the most
+recent output by default. When you open the session again — whether it is still
 running, crashed, or you have rebooted the machine — that history is replayed
 to your terminal first, so you can see what happened and pick up right where
 you left off. No plugins, no configuration, no manual `script` wrappers. Other
@@ -148,10 +148,10 @@ accept only their own flags after the command name.
 
 | Flag | Description |
 |------|-------------|
-| `-e <char>` | Set the detach character. Accepts `^X` notation. Default: `^\`. |
+| `-e <char>` | Set the detach character. Accepts `^X` notation. Default: `^\`. Also recognized when a program has switched the terminal to an extended keyboard protocol (kitty or xterm `modifyOtherKeys`). |
 | `-E` | Disable the detach character entirely. |
 | `-r <method>` | Redraw method on attach: `none`, `ctrl_l`, or `winch` (default). |
-| `-R <method>` | Clear method on attach: `none` or `move`. `move` resets the terminal after the history has been replayed, so the replayed output is wiped from the screen. |
+| `-R <method>` | Clear method on attach: `none`, `move` or `scrollback`. `move` resets the terminal before the history is replayed, so the screen holds nothing but the session. `scrollback` also erases the terminal's scrollback. |
 | `-z` | Disable suspend-key (`^Z`) processing (pass it to the program instead). |
 | `-q` | Suppress informational messages. |
 | `-t` | Disable VT100 assumptions. |
@@ -328,6 +328,17 @@ session when the value has leaked out of one.
 attach, it replays the log, or the buffer if there is no log. No configuration
 is required.
 
+Live output always reaches your terminal unchanged. A replay differs in two ways:
+
+- Requests that make a terminal answer, such as asking for its colors or cursor
+  position, are left out. The program that asked is no longer waiting, and the
+  answers would appear as stray characters at your prompt. `atch tail` leaves
+  them out too when it prints to a terminal.
+- Terminal modes that a program has turned on, such as mouse reporting, the
+  alternate screen, bracketed paste or the kitty keyboard protocol, are restored
+  even if the output that turned them on is no longer in the history. When you
+  detach, they are turned off again for your shell.
+
 ### On-disk log (persistent)
 
 Everything written to the pty is appended to a log file on disk
@@ -365,9 +376,9 @@ atch tail -f mysession       # follow live output
 
 This works whether the session is running, exited, or from a previous boot.
 
-The log cap is 1 MB by default. The log is trimmed back to the most recent 1 MB
-from time to time rather than on every write, so the file can grow to about
-twice the cap in between. You can change the cap per session with `-C`:
+The log cap is 1 MB by default. When the log outgrows it, the oldest quarter is
+dropped, so the log holds between 768 KB and 1 MB of the most recent output. You
+can change the cap per session with `-C`:
 
 ```sh
 atch -C 4m new mysession       # 4 MB cap

@@ -241,6 +241,8 @@ static int parse_options(int *argc, char ***argv)
 					clear_method = CLEAR_NONE;
 				else if (strcmp((*argv)[0], "move") == 0)
 					clear_method = CLEAR_MOVE;
+				else if (strcmp((*argv)[0], "scrollback") == 0)
+					clear_method = CLEAR_SCROLLBACK;
 				else {
 					printf("%s: Invalid clear method "
 					       "specified.\n", progname);
@@ -594,7 +596,11 @@ static int cmd_kill(int argc, char **argv)
 /* atch clear <session> — truncate the on-disk session log */
 static int cmd_clear(int argc, char **argv)
 {
+	struct term_parser past = { 0 };
+	unsigned char modes[TERM_EXTRA];
 	char log_path[600];
+	struct stat st;
+	size_t n;
 	int fd;
 
 	if (argc > 0) {
@@ -629,8 +635,20 @@ static int cmd_clear(int argc, char **argv)
 	/* O_NOFOLLOW: refuse to truncate via a symlink. Without it, anyone
 	** who can plant a symlink at <sockname>.log can redirect this truncate
 	** onto an arbitrary user-writable file. */
-	fd = open(log_path, O_WRONLY | O_TRUNC | O_NOFOLLOW);
+	fd = open(log_path, O_RDWR | O_APPEND | O_NOFOLLOW);
 	if (fd >= 0) {
+		/* A running program will not set its terminal modes again, so
+		 ** the log has to keep those. */
+		if (stat(sockname, &st) == 0)
+			term_scan(&past, fd, lseek(fd, 0, SEEK_END));
+		n = term_restore(&past, modes);
+		if (ftruncate(fd, 0) < 0 ||
+		    (n && write(fd, modes, n) != (ssize_t)n)) {
+			printf("%s: %s: %s\n", progname, log_path,
+			       strerror(errno));
+			close(fd);
+			return 1;
+		}
 		close(fd);
 		if (!quiet)
 			printf("%s: session '%s' log cleared\n",
@@ -668,6 +686,20 @@ static off_t find_tail_start(int fd, off_t size, int nlines)
 		}
 	}
 	return 0;
+}
+
+/* Print log contents, without queries if a terminal would answer them.
+** Returns -1 if stdout can no longer be written. */
+static int print_log(struct term_parser *term, const unsigned char *buf,
+		     size_t n)
+{
+	unsigned char out[BUFSIZE + TERM_EXTRA];
+
+	if (term) {
+		n = term_feed(term, buf, n, out);
+		buf = out;
+	}
+	return n && write(1, buf, n) < 0 ? -1 : 0;
 }
 
 /* The last bytes follow_log printed, used to find our place in the log. */
@@ -713,7 +745,7 @@ static off_t mark_find(int fd, const struct log_mark *m)
 ** Rotation and 'atch clear' rewrite the file in place, so before each read
 ** check that the bytes we last printed are still where we left them, and find
 ** them again if not. Returns when stdout can no longer be written. */
-static void follow_log(int fd)
+static void follow_log(int fd, struct term_parser *term)
 {
 	struct log_mark mark = { .len = 0 };
 	unsigned char buf[BUFSIZE];
@@ -741,7 +773,7 @@ static void follow_log(int fd)
 		}
 		misses = 0;
 		while ((n = pread(fd, buf, sizeof(buf), pos)) > 0) {
-			if (write(1, buf, (size_t)n) < 0)
+			if (print_log(term, buf, (size_t)n) < 0)
 				return;
 			mark_append(&mark, buf, (size_t)n);
 			pos += n;
@@ -753,6 +785,7 @@ static void follow_log(int fd)
 static int cmd_tail(int argc, char **argv)
 {
 	int follow = 0, nlines = 10;
+	struct term_parser parser = { 0 }, *term = isatty(1) ? &parser : NULL;
 	char log_path[600];
 	unsigned char rbuf[BUFSIZE];
 	off_t size, start;
@@ -815,11 +848,15 @@ static int cmd_tail(int argc, char **argv)
 		start = find_tail_start(fd, size, nlines);
 		lseek(fd, start, SEEK_SET);
 		while ((n = read(fd, rbuf, sizeof(rbuf))) > 0)
-			write(1, rbuf, (size_t)n);
+			print_log(term, rbuf, (size_t)n);
 	}
 
 	if (follow)
-		follow_log(fd);
+		follow_log(fd, term);
+	else if (term) {
+		n = (ssize_t)term_reset(term, rbuf);
+		write(1, rbuf, (size_t)n);
+	}
 
 	close(fd);
 	return 0;
@@ -922,7 +959,7 @@ static void usage(void)
 	       "  -e <char>\tSet detach character (default: ^\\)\n"
 	       "  -E\t\tDisable detach character\n"
 	       "  -r <method>\tRedraw method: none | ctrl_l | winch\n"
-	       "  -R <method>\tClear method:  none | move\n"
+	       "  -R <method>\tClear method:  none | move | scrollback\n"
 	       "  -z\t\tDisable suspend key\n"
 	       "  -q\t\tSuppress messages\n"
 	       "  -t\t\tDisable VT100 assumptions\n"
