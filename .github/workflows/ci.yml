@@ -27,7 +27,7 @@ jobs:
     container: alpine:latest
     timeout-minutes: 10
     steps:
-      - run: apk add --no-cache gcc musl-dev make python3
+      - run: apk add --no-cache gcc musl-dev make python3 bash
       - uses: actions/checkout@v7
       - run: make
       - run: sh tests/test.sh "$PWD/atch"

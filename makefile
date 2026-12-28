@@ -17,6 +17,11 @@ SRC = attach.c master.c term.c atch.c
 IMAGE = atch-builder
 BUILDDIR ?= .
 
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+MANDIR ?= $(PREFIX)/share/man
+COMPLETIONDIR ?= $(PREFIX)/share/bash-completion/completions
+
 archs = amd64 arm64
 arch ?= $(shell arch)
 
@@ -30,6 +35,22 @@ atch.1: atch.1.md
 	pandoc --standalone -t man $< -o $@
 
 man: atch.1
+
+# The manual page needs pandoc, so it is only installed if "make man" was run.
+.PHONY: install
+install: atch
+	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(COMPLETIONDIR)"
+	install -m 755 "$(BUILDDIR)/atch" "$(DESTDIR)$(BINDIR)/atch"
+	install -m 644 completions/atch.bash "$(DESTDIR)$(COMPLETIONDIR)/atch"
+	if [ -f atch.1 ]; then \
+		install -d "$(DESTDIR)$(MANDIR)/man1" && \
+		install -m 644 atch.1 "$(DESTDIR)$(MANDIR)/man1/atch.1"; \
+	fi
+
+.PHONY: uninstall
+uninstall:
+	rm -f "$(DESTDIR)$(BINDIR)/atch" "$(DESTDIR)$(COMPLETIONDIR)/atch" \
+		"$(DESTDIR)$(MANDIR)/man1/atch.1"
 
 clean:
 	rm -f atch $(OBJ) *.1.md *.c~
@@ -70,4 +91,4 @@ $(archs):
 	mkdir -p release
 	$(MAKE) build-docker arch=$@ VERSION=$(VERSION)
 	export COPYFILE_DISABLE=true; \
-	tar --no-xattrs -czf ./release/atch-linux-$@.tgz README.md LICENSE atch.1 -C ./build atch; \
+	tar --no-xattrs -czf ./release/atch-linux-$@.tgz README.md LICENSE atch.1 completions/atch.bash -C ./build atch; \

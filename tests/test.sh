@@ -1430,6 +1430,17 @@ else
     ok "replay: SKIP — python3 not available"
 fi
 
+# ── bash completion ──────────────────────────────────────────────────────────
+
+if command -v bash >/dev/null 2>&1; then
+    background completion bash "$TESTS_DIR/test_completion.bash" "$ATCH"
+    wait_for_background completion
+    fold_tap "" "$(cat "$TESTDIR/completion.out")"
+    assert_exit "completion: tests finished" 0 "$rc"
+else
+    ok "completion: SKIP — bash not available"
+fi
+
 # ── summary ──────────────────────────────────────────────────────────────────
 
 printf "\n1..%d\n" "$T"
