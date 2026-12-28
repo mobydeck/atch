@@ -117,7 +117,7 @@ To install the binary and the bash completion under `/usr/local`:
 sudo make install
 ```
 
-Set `PREFIX` for another place, for example `make install PREFIX=~/.local`, and
+Set `PREFIX` for another place, for example `make install PREFIX="$HOME/.local"`, and
 `DESTDIR` to build a package. The manual page is included if you have built it
 with `make man`, which needs [pandoc](https://pandoc.org/). `make uninstall` with
 the same settings removes the files again.
