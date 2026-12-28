@@ -467,7 +467,7 @@ static int cmd_attach(int argc, char **argv)
 		return 1;
 	}
 	/* Check ancestry before TTY so the correct error is shown first. */
-	if (check_attach_ancestry())
+	if (check_attach_ancestry(0))
 		return 1;
 	save_term();
 	if (require_tty())
@@ -942,7 +942,7 @@ int main(int argc, char **argv)
 			argv = use_shell_if_no_cmd(argc, argv);
 		/* Check ancestry before TTY so the correct error fires first. */
 		if (mode == 'a' || mode == 'A' || mode == 'c') {
-			if (check_attach_ancestry())
+			if (check_attach_ancestry(0))
 				return 1;
 		}
 		save_term();

@@ -385,52 +385,42 @@ int replay_session_log(int saved_errno)
 }
 
 /*
-** Check whether attaching to 'sockname' would be a self-attach (i.e. the
-** current process is running inside that session's ancestry chain).
+** Check whether attaching to 'sockname' would loop back into a session we are
+** already running inside (directly, or indirectly as in A -> B -> A).
 **
-** Returns 1 and prints an error if a genuine self-attach is detected.
-** Returns 0 if the attach may proceed.
+** SESSION_ENVVAR holds the chain of enclosing sessions, innermost last. It can
+** leak out of a session (e.g. a terminal emulator launched from inside one),
+** so it is only trusted if we really descend from the innermost session's
+** shell. Only that link can be checked by PID: a detached session's master is
+** reparented to init, which cuts the process tree between nested sessions.
 **
-** Called before require_tty() so that the correct diagnostic is shown even
-** when there is no terminal available.
+** Returns 1 (with errno set to EDEADLK) if the attach must be refused, 0 if it
+** may proceed. Called before require_tty() so that the correct diagnostic is
+** shown even when there is no terminal available.
 */
-int check_attach_ancestry(void)
+int check_attach_ancestry(int noerror)
 {
-	const char *tosearch = getenv(SESSION_ENVVAR);
+	const char *chain = getenv(SESSION_ENVVAR);
+	const char *innermost, *p;
+	size_t slen = strlen(sockname);
 
-	if (!tosearch || !*tosearch)
+	if (!chain || !*chain)
 		return 0;
 
-	{
-		size_t slen = strlen(sockname);
-		const char *p = tosearch;
+	innermost = strrchr(chain, ':');
+	innermost = innermost ? innermost + 1 : chain;
+	if (!session_is_ancestor(innermost))
+		return 0;
 
-		while (*p) {
-			const char *colon = strchr(p, ':');
-			size_t tlen =
-			    colon ? (size_t)(colon - p) : strlen(p);
-
-			if (tlen == slen
-			    && strncmp(p, sockname, tlen) == 0) {
-				/* Verify we are genuinely inside this
-				 * session before blocking the attach.
-				 * session_is_ancestor() reads the .ppid
-				 * file written by the master and checks
-				 * the process ancestry; if the file is
-				 * absent or the PID is not an ancestor,
-				 * ATCH_SESSION is stale → allow attach. */
-				if (session_is_ancestor(sockname)) {
-					printf
-					    ("%s: cannot attach to session '%s' from within itself\n",
-					     progname, session_shortname());
-					return 1;
-				}
-				/* Stale ATCH_SESSION — fall through. */
-			}
-			if (!colon)
-				break;
-			p = colon + 1;
-		}
+	for (p = chain; p; p = strchr(p, ':') ? strchr(p, ':') + 1 : NULL) {
+		if (strcspn(p, ":") != slen || strncmp(p, sockname, slen) != 0)
+			continue;
+		if (!noerror)
+			printf("%s: cannot attach to session '%s'"
+			       " from within itself\n",
+			       progname, session_shortname());
+		errno = EDEADLK;
+		return 1;
 	}
 	return 0;
 }
@@ -450,7 +440,7 @@ int attach_main(int noerror)
 	 * The check is performed via check_attach_ancestry(), which is also
 	 * called early in the command handlers (before require_tty) so the
 	 * correct error is shown even without a terminal. */
-	if (check_attach_ancestry())
+	if (check_attach_ancestry(noerror))
 		return 1;
 
 	/* Attempt to open the socket. Don't display an error if noerror is
@@ -785,6 +775,15 @@ int kill_main(int force)
 	return 1;
 }
 
+/* Remove the PID file a crashed master left next to its socket. */
+static void unlink_session_ppid(const char *sockpath)
+{
+	char ppid_path[800];
+
+	snprintf(ppid_path, sizeof(ppid_path), "%s.ppid", sockpath);
+	unlink(ppid_path);
+}
+
 int rm_main(int all)
 {
 	char log_path[600];
@@ -807,6 +806,7 @@ int rm_main(int all)
 		if (errno == ECONNREFUSED) {
 			unlink(sockname);
 			unlink(log_path);
+			unlink_session_ppid(sockname);
 			if (!quiet)
 				printf("%s: session '%s' removed\n",
 				       progname, name);
@@ -868,6 +868,7 @@ int rm_main(int all)
 					 "%s/%s.log", dir, ent->d_name);
 				unlink(path);
 				unlink(log_full);
+				unlink_session_ppid(path);
 				if (!quiet)
 					printf("%s: removed %s\n",
 					       progname, ent->d_name);
