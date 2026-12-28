@@ -21,6 +21,10 @@
 */
 #include "atch.h"
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
 /* The pty struct - The pty information is stored here. */
 struct pty {
 	/* File descriptor of the pty */
@@ -80,9 +84,17 @@ static struct client *clients;
 static struct pty the_pty;
 /* Input the program has not read yet. */
 static struct queue pty_input;
-/* Set when the program has exited, and when a client asked for that. */
-static volatile sig_atomic_t child_exited;
+/* Set by SIGCHLD, see program_ended(). */
+static volatile sig_atomic_t child_changed;
+static int program_status;
+/* Set when nothing has the terminal open, although the program may be alive. */
+static int pty_closed;
+/* Set when a client has asked to end the session. */
 static int kill_requested;
+/* How often to check yet if the program needs a SIGHUP, see hang_up(), and the
+** process group of the client that asked. */
+static int hangup_checks;
+static pid_t killer_pgrp;
 
 /* Persistent session log */
 static int log_fd = -1;
@@ -245,7 +257,7 @@ static RETSIGTYPE master_die(int sig)
 		/* Damn you Solaris! */
 		close(the_pty.fd);
 #endif
-		child_exited = 1;
+		child_changed = 1;
 		return;
 	}
 	/* Not exit(): the signal may have interrupted an exit() in progress,
@@ -375,6 +387,68 @@ static void kill_session(struct pty *pty, int sig)
 	killpty(pty, sig);
 	if (pgrp != pty->pid)
 		kill(-pty->pid, sig);
+}
+
+/* Has the program been told to ignore SIGTERM? Interactive shells do that. */
+static int ignores_sigterm(pid_t pid)
+{
+#if defined(__linux__)
+	char line[256];
+	unsigned long long ignored = 0;
+	FILE *f;
+
+	snprintf(line, sizeof(line), "/proc/%d/status", (int)pid);
+	f = fopen(line, "re");
+	if (!f)
+		return 0;
+	while (fgets(line, sizeof(line), f))
+		if (sscanf(line, "SigIgn: %llx", &ignored) == 1)
+			break;
+	fclose(f);
+	return (ignored >> (SIGTERM - 1)) & 1;
+#elif defined(__APPLE__)
+	int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+	struct kinfo_proc info;
+	size_t size = sizeof(info);
+
+	return sysctl(mib, 4, &info, &size, NULL, 0) == 0 && size > 0 &&
+	    (info.kp_proc.p_sigignore & sigmask(SIGTERM));
+#else
+	(void)pid;
+	return 0;
+#endif
+}
+
+/*
+** After SIGTERM: a shell ignores that, but ends on SIGHUP and passes it on to
+** its background jobs, as if a terminal window was closed. Others do not get
+** one, it could interrupt them while they are cleaning up. For the same reason,
+** wait until the shell's foreground job is gone (unless that is 'atch kill').
+*/
+static void hang_up(void)
+{
+	pid_t pgrp = tcgetpgrp(the_pty.fd);
+
+	hangup_checks--;
+	if ((pgrp == the_pty.pid || (pgrp > 0 && pgrp == killer_pgrp)) &&
+	    ignores_sigterm(the_pty.pid)) {
+		kill(the_pty.pid, SIGHUP);
+		hangup_checks = 0;
+	}
+}
+
+/* Has the program ended? Background jobs may still be using the terminal. */
+static int program_ended(void)
+{
+	static int ended;
+
+	/* SIGCHLD is also sent when it is suspended. */
+	if (child_changed && !ended) {
+		child_changed = 0;
+		ended = waitpid(the_pty.pid, &program_status, WNOHANG) ==
+		    the_pty.pid;
+	}
+	return ended;
 }
 
 /* Creates a new unix domain socket. */
@@ -612,7 +686,7 @@ static int output_blocked(void)
 	struct client *p;
 	int blocked = 0;
 
-	if (child_exited)
+	if (program_ended())
 		return 0;
 	for (p = clients; p; p = p->next) {
 		if (!p->attached)
@@ -624,9 +698,16 @@ static int output_blocked(void)
 	return blocked;
 }
 
+/* The program has ended, and so do we. */
+static void end_session(void)
+{
+	drain_clients();
+	exit(WIFEXITED(program_status) ? WEXITSTATUS(program_status) : 1);
+}
+
 /* Process activity on the pty - Input and terminal changes are sent out to
-** the attached clients. If the pty goes away, we die. */
-static void pty_activity(void)
+** the attached clients. Returns 0 if there was nothing to read. */
+static int pty_activity(void)
 {
 	unsigned char buf[BUFSIZE];
 	ssize_t len;
@@ -635,18 +716,10 @@ static void pty_activity(void)
 	/* Read the pty activity */
 	len = read(the_pty.fd, buf, sizeof(buf));
 	if (len < 0 && (errno == EAGAIN || errno == EINTR))
-		return;
-
-	/* Error -> die */
+		return 0;
 	if (len <= 0) {
-		int status;
-
-		drain_clients();
-		if (wait(&status) >= 0) {
-			if (WIFEXITED(status))
-				exit(WEXITSTATUS(status));
-		}
-		exit(1);
+		pty_closed = 1;
+		return 0;
 	}
 	scrollback_append(buf, (size_t)len);
 	write_log(buf, (size_t)len);
@@ -669,6 +742,26 @@ static void pty_activity(void)
 				    queue_write(&p->out, p->fd) < 0))
 			drop_client(p);
 	}
+	return 1;
+}
+
+/* We were asked to end the session and the program is gone. Read what it has
+** left behind, but do not wait for background jobs. */
+static void end_killed_session(void)
+{
+	int i;
+
+	for (i = 0; i < 256; i++) {
+		struct timeval tv = { 0, 20000 };
+		fd_set readfds;
+
+		FD_ZERO(&readfds);
+		FD_SET(the_pty.fd, &readfds);
+		if (select(the_pty.fd + 1, &readfds, NULL, NULL, &tv) <= 0 ||
+		    !pty_activity())
+			break;
+	}
+	end_session();
 }
 
 /* Send input to the program, without waiting for it to be read. */
@@ -859,7 +952,13 @@ static void client_activity(struct client *p)
 	/* Send a signal to the child process. */
 	else if (pkt.type == MSG_KILL) {
 		int sig = pkt.len ? (int)(unsigned char)pkt.len : SIGTERM;
+		int pgrp;
+
+		memcpy(&pgrp, pkt.u.buf, sizeof(pgrp));
+		killer_pgrp = pgrp;
 		kill_requested = 1;
+		/* The client gives up after 5 seconds. */
+		hangup_checks = sig == SIGTERM ? 100 : 0;
 		kill_session(&the_pty, sig);
 	}
 }
@@ -875,6 +974,7 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 	int nullfd;
 
 	int has_attached_client = 0;
+	sigset_t block, unblocked;
 
 	/* Okay, disassociate ourselves from the original terminal, as we
 	 ** don't care what happens to it. */
@@ -929,11 +1029,28 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 	if (nullfd > 2)
 		close(nullfd);
 
+	/* Only while waiting, so that we do not miss it. */
+	sigemptyset(&block);
+	sigaddset(&block, SIGCHLD);
+	sigprocmask(SIG_BLOCK, &block, &unblocked);
+	sigdelset(&unblocked, SIGCHLD);
+
 	/* Loop forever. */
 	while (1) {
 		int new_has_attached_client = 0;
-		struct timeval tv = { 1, 0 };
-		int blocked = output_blocked();
+		struct timespec tv = { 1, 0 };
+		int n;
+
+		if (program_ended()) {
+			if (kill_requested)
+				end_killed_session();
+			if (pty_closed)
+				end_session();
+		} else if (hangup_checks) {
+			hang_up();
+			tv.tv_sec = 0;
+			tv.tv_nsec = 50 * 1000000;
+		}
 
 		/* Re-initialize the file descriptor sets for select. */
 		FD_ZERO(&readfds);
@@ -948,7 +1065,7 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 		if (waitattach) {
 			if (clients && clients->attached)
 				waitattach = 0;
-		} else if (!blocked) {
+		} else if (!pty_closed && !output_blocked()) {
 			FD_SET(the_pty.fd, &readfds);
 		}
 		if (pty_input.len)
@@ -976,14 +1093,17 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 			has_attached_client = new_has_attached_client;
 		}
 
-		/* Wait for something to happen. While we are not reading from
-		 ** the pty, check regularly if the program is still there. */
-		if (select(highest_fd + 1, &readfds, &writefds, NULL,
-			   blocked ? &tv : NULL) < 0) {
+		/* Wait for something to happen. The program can open the
+		 ** terminal again, so check for that now and then. */
+		n = pselect(highest_fd + 1, &readfds, &writefds, NULL,
+			    pty_closed || hangup_checks ? &tv : NULL, &unblocked);
+		if (n < 0) {
 			if (errno == EINTR || errno == EAGAIN)
 				continue;
 			exit(1);
 		}
+		if (n == 0)
+			pty_closed = 0;
 
 		/* New client? */
 		if (FD_ISSET(s, &readfds))

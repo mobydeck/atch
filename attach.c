@@ -948,7 +948,7 @@ int push_main()
 static int send_kill(int sig)
 {
 	struct packet pkt;
-	int s;
+	int s, pgrp = (int)getpgrp();
 	ssize_t ret;
 
 	s = connect_socket(sockname);
@@ -957,6 +957,7 @@ static int send_kill(int sig)
 	memset(&pkt, 0, sizeof(pkt));
 	pkt.type = MSG_KILL;
 	pkt.len = (unsigned char)sig;
+	memcpy(pkt.u.buf, &pgrp, sizeof(pgrp));
 	ret = write_all(s, &pkt, sizeof(pkt));
 	close(s);
 	return ret;

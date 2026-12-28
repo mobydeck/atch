@@ -200,7 +200,7 @@ that contains a `/` is used as a file system path instead. If no command is give
 
 | Command | Description |
 |---------|-------------|
-| `kill [-f] <session>` | Stop a session and its foreground job: SIGTERM, then SIGKILL after 5 seconds if needed. `-f` (`--force`) sends SIGKILL right away. |
+| `kill [-f] <session>` | Stop a session and its foreground job: SIGTERM, then SIGKILL after 5 seconds if needed. An interactive shell gets SIGHUP once its foreground job has ended, and passes it on to its background jobs. `-f` (`--force`) sends SIGKILL right away; background jobs may survive that. |
 | `rename [<session>] <name>` | Rename a session, running or not. Without `<session>`, rename the one you are in. |
 | `clear [<session>]` | Empty the session log. Without `<session>`, that of the one you are in. |
 | `rm [-a] [<session>]` | Remove a stale or exited session and its log. `-a` removes all of them. Running sessions are refused; use `kill` first. |

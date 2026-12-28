@@ -7,20 +7,11 @@ import subprocess
 import sys
 import time
 
-from ptytest import ATCH, DIR, Client, atch, check, in_order, log, start
-
-HOME = os.environ["HOME"]
+from ptytest import ATCH, DIR, HOME, Client, atch, check, in_order, log, start, wait_for
 
 
 def files(name, directory=DIR):
     return sorted(f for f in os.listdir(directory) if f.split(".")[0] == name)
-
-
-def wait_for(condition, timeout=3):
-    end = time.time() + timeout
-    while not condition() and time.time() < end:
-        time.sleep(0.02)
-    return condition()
 
 
 # log and tail

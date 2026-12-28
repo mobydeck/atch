@@ -110,7 +110,7 @@ enum
 	MSG_DETACH	= 2,
 	MSG_WINCH	= 3,
 	MSG_REDRAW	= 4,
-	MSG_KILL	= 5,
+	MSG_KILL	= 5,	/* len: the signal; buf: an int, our process group */
 	MSG_RENAME	= 6,	/* the name in pieces, then an empty one */
 };
 

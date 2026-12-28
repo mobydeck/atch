@@ -15,7 +15,8 @@ import time
 signal.alarm(100)  # rather fail than hang
 ATCH = sys.argv[1]
 GROUP = os.path.basename(sys.argv[0])[len("test_"):-len(".py")]
-DIR = os.path.join(os.environ["HOME"], ".cache/atch")
+HOME = os.environ["HOME"]
+DIR = os.path.join(HOME, ".cache/atch")
 
 
 def check(name, ok, got=b""):
@@ -37,6 +38,13 @@ def start(name, script, *options):
 def log(name):
     with open(os.path.join(DIR, name + ".log"), "rb") as f:
         return f.read()
+
+
+def wait_for(condition, timeout=5):
+    end = time.time() + timeout
+    while not condition() and time.time() < end:
+        time.sleep(0.02)
+    return condition()
 
 
 class Client:
