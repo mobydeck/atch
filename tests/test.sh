@@ -78,6 +78,58 @@ fold_tap() {
 # Kill a named session and wait for its socket to vanish.
 tidy() { "$ATCH" kill "$1" >/dev/null 2>&1; sleep 0.05; }
 
+# ── slow tests ───────────────────────────────────────────────────────────────
+# These mostly wait and do not depend on anything else, so start them now, each
+# with a home directory of its own. Their results are reported further down.
+
+TESTS_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+
+# Usage: background <name> <command...>
+background() {
+    local name="$1"
+    shift
+    mkdir "$TESTDIR/$name"
+    (
+        export HOME="$TESTDIR/$name"
+        "$@" > "$TESTDIR/$name.out" 2>&1
+        echo "$?" > "$TESTDIR/$name.rc"
+    ) &
+    eval "pid_$(echo "$name" | tr - _)=$!"
+}
+
+# Sets rc to the exit status of a command started with background.
+wait_for_background() {
+    eval "wait \"\$pid_$(echo "$1" | tr - _)\""
+    rc=$(cat "$TESTDIR/$1.rc")
+}
+
+fd_leak() (
+    ulimit -n 64 2>/dev/null || true
+    LEAK_FAIL=0
+    i=0
+    while [ $i -lt 50 ]; do
+        out=$("$ATCH" start "leak-$i" sleep 999 2>&1)
+        lrc=$?
+        if [ "$lrc" -ne 0 ]; then
+            LEAK_FAIL=1
+            break
+        fi
+        "$ATCH" kill "leak-$i" >/dev/null 2>&1
+        sleep 0.02
+        i=$((i + 1))
+    done
+    i=0; while [ $i -lt 50 ]; do "$ATCH" kill "leak-$i" >/dev/null 2>&1; i=$((i + 1)); done
+    exit $LEAK_FAIL
+)
+
+background fd-leak fd_leak
+if command -v python3 >/dev/null 2>&1; then
+    export PYTHONDONTWRITEBYTECODE=1
+    for name in replay clients; do
+        background "$name" python3 "$TESTS_DIR/test_$name.py" "$ATCH"
+    done
+fi
+
 # ── 1. help / version ────────────────────────────────────────────────────────
 
 run "$ATCH" --help
@@ -850,25 +902,8 @@ fi
 # openpty fallback leaks fds on error paths. Under a tight fd limit,
 # leaked fds accumulate and eventually prevent new sessions from starting.
 
-(
-    ulimit -n 64 2>/dev/null || true
-    LEAK_FAIL=0
-    i=0
-    while [ $i -lt 50 ]; do
-        out=$("$ATCH" start "leak-$i" sleep 999 2>&1)
-        lrc=$?
-        if [ "$lrc" -ne 0 ]; then
-            LEAK_FAIL=1
-            break
-        fi
-        "$ATCH" kill "leak-$i" >/dev/null 2>&1
-        sleep 0.02
-        i=$((i + 1))
-    done
-    i=0; while [ $i -lt 50 ]; do "$ATCH" kill "leak-$i" >/dev/null 2>&1; i=$((i + 1)); done
-    exit $LEAK_FAIL
-)
-if [ $? -eq 0 ]; then
+wait_for_background fd-leak
+if [ "$rc" -eq 0 ]; then
     ok "fd-leak: 50 create/destroy cycles under ulimit -n 64"
 else
     fail "fd-leak: session failed under low fd limit (possible fd leak)" "50 cycles" "failed early"
@@ -1386,19 +1421,10 @@ else
 fi
 
 if command -v python3 >/dev/null 2>&1; then
-    # These mostly wait, so run them side by side.
     for name in replay clients; do
-        mkdir "$TESTDIR/$name"
-        (
-            export HOME="$TESTDIR/$name" PYTHONDONTWRITEBYTECODE=1
-            python3 "$TESTS_DIR/test_$name.py" "$ATCH" > "$TESTDIR/$name.out" 2>&1
-            echo "$?" > "$TESTDIR/$name.rc"
-        ) &
-    done
-    wait
-    for name in replay clients; do
+        wait_for_background "$name"
         fold_tap "" "$(cat "$TESTDIR/$name.out")"
-        assert_exit "$name: tests finished" 0 "$(cat "$TESTDIR/$name.rc")"
+        assert_exit "$name: tests finished" 0 "$rc"
     done
 else
     ok "replay: SKIP — python3 not available"
