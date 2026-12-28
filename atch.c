@@ -649,6 +649,85 @@ static off_t find_tail_start(int fd, off_t size, int nlines)
 	return 0;
 }
 
+/* The last bytes follow_log printed, used to find our place in the log. */
+struct log_mark {
+	unsigned char buf[512];
+	size_t len;
+};
+
+static void mark_append(struct log_mark *m, const unsigned char *data, size_t n)
+{
+	size_t keep;
+
+	if (n > sizeof(m->buf)) {
+		data += n - sizeof(m->buf);
+		n = sizeof(m->buf);
+	}
+	keep = sizeof(m->buf) - n;
+	if (keep > m->len)
+		keep = m->len;
+	memmove(m->buf, m->buf + m->len - keep, keep);
+	memcpy(m->buf + keep, data, n);
+	m->len = keep + n;
+}
+
+/* Return the offset just past the last occurrence of m in the log, or -1. */
+static off_t mark_find(int fd, const struct log_mark *m)
+{
+	off_t size = lseek(fd, 0, SEEK_END), found = -1;
+	unsigned char *data;
+	ssize_t n;
+
+	if (size <= 0 || !(data = malloc((size_t)size)))
+		return -1;
+	n = pread(fd, data, (size_t)size, 0);
+	for (n -= (ssize_t)m->len; n >= 0 && found < 0; n--)
+		if (memcmp(data + n, m->buf, m->len) == 0)
+			found = (off_t)n + (off_t)m->len;
+	free(data);
+	return found;
+}
+
+/* Print log output as it arrives, starting at fd's current offset.
+** Rotation and 'atch clear' rewrite the file in place, so before each read
+** check that the bytes we last printed are still where we left them, and find
+** them again if not. Returns when stdout can no longer be written. */
+static void follow_log(int fd)
+{
+	struct log_mark mark = { .len = 0 };
+	unsigned char buf[BUFSIZE];
+	off_t pos = lseek(fd, 0, SEEK_CUR);
+	int misses = 0;
+	ssize_t n;
+
+	n = pos < (off_t)sizeof(mark.buf) ? pos : (off_t)sizeof(mark.buf);
+	n = pread(fd, mark.buf, (size_t)n, pos - n);
+	mark.len = n > 0 ? (size_t)n : 0;
+
+	for (;;) {
+		usleep(250000);
+		n = pread(fd, buf, mark.len, pos - (off_t)mark.len);
+		if (n != (ssize_t)mark.len || memcmp(buf, mark.buf, mark.len)) {
+			off_t found = mark_find(fd, &mark);
+
+			/* We may have caught a rotation half done: look twice
+			 ** before deciding our place in the log is gone. */
+			if (found < 0 && ++misses < 2)
+				continue;
+			if (found < 0)
+				mark.len = 0;
+			pos = found < 0 ? 0 : found;
+		}
+		misses = 0;
+		while ((n = pread(fd, buf, sizeof(buf), pos)) > 0) {
+			if (write(1, buf, (size_t)n) < 0)
+				return;
+			mark_append(&mark, buf, (size_t)n);
+			pos += n;
+		}
+	}
+}
+
 /* atch tail [-f] [-n N] <session> — print last N lines of session log */
 static int cmd_tail(int argc, char **argv)
 {
@@ -718,14 +797,8 @@ static int cmd_tail(int argc, char **argv)
 			write(1, rbuf, (size_t)n);
 	}
 
-	if (follow) {
-		signal(SIGPIPE, SIG_IGN);
-		for (;;) {
-			usleep(250000);
-			while ((n = read(fd, rbuf, sizeof(rbuf))) > 0)
-				write(1, rbuf, (size_t)n);
-		}
-	}
+	if (follow)
+		follow_log(fd);
 
 	close(fd);
 	return 0;

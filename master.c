@@ -96,7 +96,9 @@ static int open_log(const char *path)
 	** with the session-dir uid/mode check, this stops an attacker who
 	** controls the session directory from redirecting the log into an
 	** arbitrary file via a pre-placed symlink. */
-	fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+	/* O_APPEND: 'atch clear' truncates the file behind our back; without it
+	** the next write would land at the old offset, after a run of NULs. */
+	fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
 	if (fd < 0)
 		return -1;
 
