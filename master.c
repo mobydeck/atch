@@ -127,6 +127,10 @@ static void cleanup_session(void)
 {
 	char ppid_path[600];
 
+	/* Don't let a signal restart the cleanup halfway through. */
+	signal(SIGINT, SIG_IGN);
+	signal(SIGTERM, SIG_IGN);
+
 	if (log_fd >= 0) {
 		time_t age = time(NULL) - master_start_time;
 		char agebuf[32];
@@ -156,7 +160,10 @@ static RETSIGTYPE master_die(int sig)
 #endif
 		return;
 	}
-	exit(1);
+	/* Not exit(): the signal may have interrupted an exit() in progress,
+	 ** and calling it twice is undefined (musl aborts, skipping cleanup). */
+	cleanup_session();
+	_exit(1);
 }
 
 /* Sets a file descriptor to non-blocking mode. */
@@ -657,6 +664,12 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 	/* Set a trap to write the end marker and unlink the socket when we die. */
 	atexit(cleanup_session);
 
+	/* Our parent sends SIGTERM if the program cannot be executed, so be
+	 ** ready to clean up before starting it. (Handlers, unlike SIG_IGN
+	 ** below, are not inherited across exec.) */
+	signal(SIGINT, master_die);
+	signal(SIGTERM, master_die);
+
 	/* Create a pty in which the process is running. */
 	signal(SIGCHLD, master_die);
 	if (init_pty(argv, statusfd) < 0) {
@@ -681,8 +694,6 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 	signal(SIGHUP, SIG_IGN);
 	signal(SIGTTIN, SIG_IGN);
 	signal(SIGTTOU, SIG_IGN);
-	signal(SIGINT, master_die);
-	signal(SIGTERM, master_die);
 
 	/* Close statusfd, since we don't need it anymore. */
 	if (statusfd != -1)
