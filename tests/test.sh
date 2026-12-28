@@ -670,6 +670,8 @@ assert_contains "-C missing arg: message"            "No log size" "$out"
 run "$ATCH" start -C foo C-bad sleep 999
 assert_exit     "-C invalid: exit 1"                 1 "$rc"
 assert_contains "-C invalid: message"                "Invalid log size" "$out"
+run "$ATCH" start -C 99999999999999999m C-bad sleep 999
+assert_contains "-C too large: message"              "Invalid log size" "$out"
 
 # ── 21. tail command ─────────────────────────────────────────────────────────
 
@@ -1384,9 +1386,20 @@ else
 fi
 
 if command -v python3 >/dev/null 2>&1; then
-    out=$(python3 "$TESTS_DIR/test_replay.py" "$ATCH" 2>&1)
-    assert_exit "replay: tests finished" 0 "$?"
-    fold_tap "" "$out"
+    # These mostly wait, so run them side by side.
+    for name in replay clients; do
+        mkdir "$TESTDIR/$name"
+        (
+            export HOME="$TESTDIR/$name" PYTHONDONTWRITEBYTECODE=1
+            python3 "$TESTS_DIR/test_$name.py" "$ATCH" > "$TESTDIR/$name.out" 2>&1
+            echo "$?" > "$TESTDIR/$name.rc"
+        ) &
+    done
+    wait
+    for name in replay clients; do
+        fold_tap "" "$(cat "$TESTDIR/$name.out")"
+        assert_exit "$name: tests finished" 0 "$(cat "$TESTDIR/$name.rc")"
+    done
 else
     ok "replay: SKIP — python3 not available"
 fi

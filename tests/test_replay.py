@@ -1,97 +1,21 @@
 """End-to-end tests of attach, replay and detach, through a real pty.
 
-Usage: python3 test_replay.py <path-to-atch> (HOME must be a scratch directory)
-Prints one TAP line per test, without a plan.
+Usage: python3 test_replay.py <path-to-atch> (see ptytest.py)
 """
 import os
-import pty
 import re
-import select
 import signal
 import subprocess
 import sys
-import termios
 import time
 
-signal.alarm(100)  # rather fail than hang
-ATCH = sys.argv[1]
-DIR = os.path.join(os.environ["HOME"], ".cache/atch")
+from ptytest import ATCH, DIR, Client, atch, check, in_order, log, start
+
 QUERIES = r"\033[c\033[6n\033]11;?\a\033[?u\033P+q544e\033\\"
 RAW_QUERIES = QUERIES.encode().decode("unicode_escape").encode()
 TUI = r"\033[?1049h\033[?1000;1002;1006h\033[?2004h\033[>1u"
 TUI_ON = b"\033[?1049h", b"\033[?1002h", b"\033[?1006h", b"\033[?2004h", b"\033[>1u"
 TUI_OFF = b"\033[<1u", b"\033[?1049l", b"\033[?1002l", b"\033[?1006l", b"\033[?2004l"
-
-
-def check(name, ok, got=b""):
-    print("%s - replay: %s" % ("ok" if ok else "not ok", name))
-    if not ok:
-        print("# got: %r" % (got,))
-    sys.stdout.flush()
-
-
-def atch(*args):
-    return subprocess.run([ATCH, *args], stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).stdout
-
-
-def start(name, script, *options):
-    atch("-q", *options, "start", name, "sh", "-c", script)
-
-
-def log(name):
-    with open(os.path.join(DIR, name + ".log"), "rb") as f:
-        return f.read()
-
-
-class Client:
-    def __init__(self, *args, program=ATCH):
-        self.out = b""
-        self.pid, self.fd = pty.fork()
-        if self.pid == 0:
-            os.execvp(program, [program, *args])
-
-    def read(self, until=None, timeout=5.0):
-        """Read until the output contains something, or nothing more comes."""
-        end = time.time() + timeout
-        while time.time() < end and not (until and until in self.out):
-            if not select.select([self.fd], [], [], 0.3 if until is None else 0.05)[0]:
-                if until is None:
-                    break
-                continue
-            try:
-                data = os.read(self.fd, 65536)
-            except OSError:
-                break
-            if not data:
-                break
-            self.out += data
-        return self.out
-
-    def send(self, data):
-        os.write(self.fd, data)
-
-    def ready(self, until):
-        """Read until the output contains something and keys are passed on."""
-        self.read(until)
-        end = time.time() + 5
-        while termios.tcgetattr(self.fd)[3] & termios.ICANON and time.time() < end:
-            time.sleep(0.005)
-        return self.out
-
-    def detach(self, key=b"\x1c"):
-        self.out = b""
-        self.send(key)
-        return self.read(b"detached after")
-
-    def close(self):
-        self.read()
-        os.close(self.fd)
-        try:
-            os.kill(self.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        os.waitpid(self.pid, 0)
 
 
 def suspending_shell(*args):
@@ -117,16 +41,6 @@ def suspending_shell(*args):
 if sys.argv[2:3] == ["suspend"]:
     suspending_shell(*sys.argv[3:])
     sys.exit()
-
-
-def in_order(data, *parts):
-    pos = 0
-    for part in parts:
-        pos = data.find(part, pos)
-        if pos < 0:
-            return False
-        pos += len(part)
-    return True
 
 
 # Queries are not replayed, neither from the log nor from memory, but they do

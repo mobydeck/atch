@@ -140,23 +140,22 @@ int dont_have_tty;
 static int parse_size(const char *s, size_t *out)
 {
 	char *end;
-	unsigned long v;
+	unsigned long v, unit = 1;
 
-	if (!s || !*s)
+	if (!s || *s < '0' || *s > '9')
 		return 1;
+	errno = 0;
 	v = strtoul(s, &end, 10);
-	if (end == s)
-		return 1;
 	if (*end == 'k' || *end == 'K') {
-		v *= 1024;
+		unit = 1024;
 		end++;
 	} else if (*end == 'm' || *end == 'M') {
-		v *= 1024 * 1024;
+		unit = 1024 * 1024;
 		end++;
 	}
-	if (*end != '\0')
+	if (*end != '\0' || errno || v > LONG_MAX / unit)
 		return 1;
-	*out = (size_t)v;
+	*out = (size_t)(v * unit);
 	return 0;
 }
 
@@ -201,7 +200,8 @@ static int parse_options(int *argc, char ***argv)
 						detach_char =
 						    (*argv)[0][1] & 037;
 				} else
-					detach_char = (*argv)[0][0];
+					detach_char =
+					    (unsigned char)(*argv)[0][0];
 				break;
 			} else if (*p == 'r') {
 				++(*argv);

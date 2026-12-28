@@ -38,6 +38,20 @@ struct pty {
 	struct winsize ws;
 };
 
+/* Data waiting to be written: len bytes, starting at buf + pos. */
+struct queue {
+	unsigned char *buf;
+	size_t pos, len, size;
+};
+
+/* Stop reading from the program while every attached client has this much
+** output waiting. The program then has to wait for the fastest one. */
+#define OUTPUT_HIGH (64 * 1024)
+/* A client that falls this far behind another skips ahead. */
+#define OUTPUT_MAX (1024 * 1024 + 2 * SCROLLBACK_SIZE)
+/* Stop accepting input while this much is waiting for the program. */
+#define INPUT_MAX (64 * 1024)
+
 /* A connected client */
 struct client {
 	/* The next client in the linked list. */
@@ -48,16 +62,24 @@ struct client {
 	int fd;
 	/* Whether or not the client is attached. */
 	int attached;
-	/* Scrollback being replayed: a copy, and how much of it was sent. */
-	unsigned char *replay;
-	size_t replay_pos;
-	size_t replay_len;
+	/* Whether it is sending input (see INPUT_MAX). */
+	int pushing;
+	/* Output it has not taken yet. */
+	struct queue out;
+	/* The packet being received, and how much of it has arrived. */
+	struct packet pkt;
+	size_t pkt_len;
 };
 
 /* The list of connected clients. */
 static struct client *clients;
 /* The pseudo-terminal created for the child process. */
 static struct pty the_pty;
+/* Input the program has not read yet. */
+static struct queue pty_input;
+/* Set when the program has exited, and when a client asked for that. */
+static volatile sig_atomic_t child_exited;
+static int kill_requested;
 
 /* Persistent session log */
 static int log_fd = -1;
@@ -151,7 +173,8 @@ static int open_log(const char *path)
 	** arbitrary file via a pre-placed symlink. */
 	/* O_APPEND: 'atch clear' truncates the file behind our back; without it
 	** the next write would land at the old offset, after a run of NULs. */
-	fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+	fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW |
+		  O_CLOEXEC, 0600);
 	if (fd < 0)
 		return -1;
 
@@ -216,6 +239,7 @@ static RETSIGTYPE master_die(int sig)
 		/* Damn you Solaris! */
 		close(the_pty.fd);
 #endif
+		child_exited = 1;
 		return;
 	}
 	/* Not exit(): the signal may have interrupted an exit() in progress,
@@ -379,17 +403,14 @@ static int create_socket(char *name)
 		return -1;
 	}
 	umask(omask);		/* umask always succeeds, errno is untouched. */
-	if (listen(s, 128) < 0) {
-		close(s);
-		return -1;
-	}
-	if (setnonblocking(s) < 0) {
-		close(s);
-		return -1;
-	}
 	/* chmod it to enforce 0600 regardless of platform quirks */
-	if (chmod(name, 0600) < 0) {
+	if (listen(s, 128) < 0 || setnonblocking(s) < 0 ||
+	    chmod(name, 0600) < 0) {
+		int saved_errno = errno;
+
 		close(s);
+		unlink(name);
+		errno = saved_errno;
 		return -1;
 	}
 	return s;
@@ -434,6 +455,53 @@ static void scrollback_append(const unsigned char *buf, size_t len)
 	}
 }
 
+static int queue_add(struct queue *q, const unsigned char *buf, size_t len)
+{
+	if (!len)
+		return 0;
+	if (q->pos && q->pos + q->len + len > q->size) {
+		memmove(q->buf, q->buf + q->pos, q->len);
+		q->pos = 0;
+	}
+	if (q->pos + q->len + len > q->size) {
+		size_t size = 2 * (q->len + len);
+		unsigned char *p = realloc(q->buf, size);
+
+		if (!p)
+			return -1;
+		q->buf = p;
+		q->size = size;
+	}
+	memcpy(q->buf + q->pos + q->len, buf, len);
+	q->len += len;
+	return 0;
+}
+
+static void queue_clear(struct queue *q)
+{
+	free(q->buf);
+	memset(q, 0, sizeof(*q));
+}
+
+/* Write as much as fd takes without blocking. Returns -1 on error. */
+static int queue_write(struct queue *q, int fd)
+{
+	while (q->len > 0) {
+		ssize_t n = write(fd, q->buf + q->pos, q->len);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0 && errno == EAGAIN)
+			return 0;
+		if (n <= 0)
+			return -1;
+		q->pos += (size_t)n;
+		q->len -= (size_t)n;
+	}
+	queue_clear(q);
+	return 0;
+}
+
 /* Close the connection to a client and forget about it. */
 static void drop_client(struct client *p)
 {
@@ -441,48 +509,17 @@ static void drop_client(struct client *p)
 	if (p->next)
 		p->next->pprev = p->pprev;
 	*(p->pprev) = p->next;
-	free(p->replay);
+	queue_clear(&p->out);
 	free(p);
 }
 
-/* Drain pending scrollback data to client p's non-blocking socket.
-** Sets p->attached = 1 when replay is complete. */
-static void replay_drain(struct client *p)
-{
-	while (p->replay_pos < p->replay_len) {
-		ssize_t n;
-
-		n = write(p->fd, p->replay + p->replay_pos,
-			  p->replay_len - p->replay_pos);
-
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			if (errno == EAGAIN)
-				return;
-			/* Write error: remove this client */
-			drop_client(p);
-			return;
-		}
-		p->replay_pos += (size_t)n;
-	}
-	free(p->replay);
-	p->replay = NULL;
-	p->replay_pos = p->replay_len = 0;
-	p->attached = 1;
-}
-
-/* Begin scrollback replay to client p.
-** Called from the MSG_ATTACH handler in client_activity. */
-static void replay_start(struct client *p)
+/* Queue the scrollback for client p. */
+static int queue_replay(struct client *p)
 {
 	struct term_parser past = scrollback_past, filter = { 0 };
 	unsigned char modes[TERM_EXTRA], *ring, *out;
 	size_t first = SCROLLBACK_SIZE - scrollback_head, n, skip;
-
-	free(p->replay);
-	p->replay = NULL;
-	p->replay_pos = p->replay_len = 0;
+	int ret = -1;
 
 	ring = malloc(SCROLLBACK_SIZE);
 	/* modes, ring and a final flush */
@@ -498,32 +535,100 @@ static void replay_start(struct client *p)
 		n += term_feed(&filter, ring + skip, scrollback_len - skip,
 			       out + n);
 		n += term_flush(&filter, out + n);
-		p->replay = out;
-		p->replay_len = n;
-		out = NULL;
+		ret = queue_add(&p->out, out, n);
 	}
 	free(ring);
 	free(out);
-	replay_drain(p);
+	return ret;
+}
+
+/* Send output that is already in the scrollback to client p. */
+static int send_output(struct client *p, const unsigned char *buf, size_t len)
+{
+	if (p->out.len + len <= OUTPUT_MAX)
+		return queue_add(&p->out, buf, len);
+
+	/* Too far behind: cancel the sequence it may be in the middle of, and
+	 ** continue with the most recent output. */
+	queue_clear(&p->out);
+	if (queue_add(&p->out, (const unsigned char *)"\030", 1) < 0)
+		return -1;
+	return queue_replay(p);
+}
+
+/* The program has ended. Give clients a chance to receive the last of its
+** output, as long as they are still taking some. */
+static void drain_clients(void)
+{
+	struct client *p, *next;
+	struct timeval tv;
+	fd_set writefds;
+	int highest_fd, n;
+
+	for (;;) {
+		FD_ZERO(&writefds);
+		highest_fd = -1;
+		for (p = clients; p; p = p->next) {
+			if (!p->out.len)
+				continue;
+			FD_SET(p->fd, &writefds);
+			if (p->fd > highest_fd)
+				highest_fd = p->fd;
+		}
+		if (highest_fd < 0)
+			return;
+		tv.tv_sec = kill_requested ? 0 : 5;
+		tv.tv_usec = kill_requested ? 500000 : 0;
+		n = select(highest_fd + 1, NULL, &writefds, NULL, &tv);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return;
+		for (p = clients; p; p = next) {
+			next = p->next;
+			if (FD_ISSET(p->fd, &writefds) &&
+			    queue_write(&p->out, p->fd) < 0)
+				drop_client(p);
+		}
+	}
+}
+
+/* Is there a reason to leave the program's output in the pty for now? */
+static int output_blocked(void)
+{
+	struct client *p;
+	int blocked = 0;
+
+	if (child_exited)
+		return 0;
+	for (p = clients; p; p = p->next) {
+		if (!p->attached)
+			continue;
+		if (p->out.len < OUTPUT_HIGH)
+			return 0;
+		blocked = 1;
+	}
+	return blocked;
 }
 
 /* Process activity on the pty - Input and terminal changes are sent out to
 ** the attached clients. If the pty goes away, we die. */
-static void pty_activity(int s)
+static void pty_activity(void)
 {
 	unsigned char buf[BUFSIZE];
 	ssize_t len;
 	struct client *p, *next;
-	fd_set readfds, writefds;
-	int highest_fd, nclients;
 
 	/* Read the pty activity */
 	len = read(the_pty.fd, buf, sizeof(buf));
+	if (len < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
 
 	/* Error -> die */
 	if (len <= 0) {
 		int status;
 
+		drain_clients();
 		if (wait(&status) >= 0) {
 			if (WIFEXITED(status))
 				exit(WEXITSTATUS(status));
@@ -544,58 +649,21 @@ static void pty_activity(int s)
 		exit(1);
 #endif
 
- top:
-	/*
-	 ** Wait until at least one client is writable. Also wait on the control
-	 ** socket in case a new client tries to connect.
-	 */
-	FD_ZERO(&readfds);
-	FD_ZERO(&writefds);
-	FD_SET(s, &readfds);
-	highest_fd = s;
-	for (p = clients, nclients = 0; p; p = p->next) {
-		if (!p->attached)
-			continue;
-		FD_SET(p->fd, &writefds);
-		if (p->fd > highest_fd)
-			highest_fd = p->fd;
-		nclients++;
-	}
-	if (nclients == 0)
-		return;
-	if (select(highest_fd + 1, &readfds, &writefds, NULL, NULL) < 0)
-		return;
-
 	/* Send the data out to the clients. */
-	for (p = clients, nclients = 0; p; p = next) {
-		ssize_t written;
-
+	for (p = clients; p; p = next) {
 		next = p->next;
-		if (!FD_ISSET(p->fd, &writefds))
-			continue;
-
-		written = 0;
-		while (written < len) {
-			ssize_t n = write(p->fd, buf + written, len - written);
-
-			if (n > 0) {
-				written += n;
-				continue;
-			} else if (n < 0 && errno == EINTR)
-				continue;
-			break;
-		}
-		if (written == len) {
-			nclients++;
-		} else if (errno != EAGAIN) {
-			/* Write error: drop this client */
+		if (p->attached && (send_output(p, buf, (size_t)len) < 0 ||
+				    queue_write(&p->out, p->fd) < 0))
 			drop_client(p);
-		}
 	}
+}
 
-	/* Try again if nothing happened. */
-	if (!FD_ISSET(s, &readfds) && nclients == 0)
-		goto top;
+/* Send input to the program, without waiting for it to be read. */
+static void send_input(const unsigned char *buf, size_t len)
+{
+	if (queue_add(&pty_input, buf, len) < 0 ||
+	    queue_write(&pty_input, the_pty.fd) < 0)
+		queue_clear(&pty_input);
 }
 
 /* Process activity on the control socket */
@@ -615,15 +683,12 @@ static void control_activity(int s)
 	}
 
 	/* Link it in. */
-	p = malloc(sizeof(struct client));
+	p = calloc(1, sizeof(struct client));
 	if (!p) {
 		close(fd);
 		return;
 	}
 	p->fd = fd;
-	p->attached = 0;
-	p->replay = NULL;
-	p->replay_pos = p->replay_len = 0;
 	p->pprev = &clients;
 	p->next = *(p->pprev);
 	if (p->next)
@@ -638,30 +703,43 @@ static void client_activity(struct client *p)
 	struct packet pkt;
 
 	/* Read the activity. */
-	len = read(p->fd, &pkt, sizeof(struct packet));
+	len = read(p->fd, (char *)&p->pkt + p->pkt_len,
+		   sizeof(struct packet) - p->pkt_len);
 	if (len < 0 && (errno == EAGAIN || errno == EINTR))
 		return;
 
 	/* Close the client on an error. */
-	if (len != sizeof(struct packet)) {
+	if (len <= 0) {
 		drop_client(p);
 		return;
 	}
 
+	/* A packet can arrive in pieces. */
+	p->pkt_len += (size_t)len;
+	if (p->pkt_len < sizeof(struct packet))
+		return;
+	pkt = p->pkt;
+	p->pkt_len = 0;
+	p->pushing = pkt.type == MSG_PUSH;
+
 	/* Push out data to the program. */
 	if (pkt.type == MSG_PUSH) {
 		if (pkt.len <= sizeof(pkt.u.buf))
-			write_buf_or_fail(the_pty.fd, pkt.u.buf, pkt.len);
+			send_input(pkt.u.buf, pkt.len);
 	}
 
 	/* Attach or detach from the program. */
 	else if (pkt.type == MSG_ATTACH) {
-		if (pkt.len)
-			p->attached = 1;	/* client loaded log; skip ring */
-		else
-			replay_start(p);
-	} else if (pkt.type == MSG_DETACH)
+		p->attached = 1;
+		/* Skip the replay if the client has loaded the log. Without
+		 ** logging, all it can have found is that of an older session. */
+		if ((!pkt.len || log_fd < 0) &&
+		    (queue_replay(p) < 0 || queue_write(&p->out, p->fd) < 0))
+			drop_client(p);
+	} else if (pkt.type == MSG_DETACH) {
 		p->attached = 0;
+		queue_clear(&p->out);
+	}
 
 	/* Window size change request, without a forced redraw. */
 	else if (pkt.type == MSG_WINCH) {
@@ -691,7 +769,7 @@ static void client_activity(struct client *p)
 
 			if (((the_pty.term.c_lflag & (ECHO | ICANON)) == 0) &&
 			    (the_pty.term.c_cc[VMIN] == 1)) {
-				write_buf_or_fail(the_pty.fd, &c, 1);
+				send_input((unsigned char *)&c, 1);
 			}
 		}
 		/* Send a WINCH signal to the program. */
@@ -703,6 +781,7 @@ static void client_activity(struct client *p)
 	/* Send a signal to the child process. */
 	else if (pkt.type == MSG_KILL) {
 		int sig = pkt.len ? (int)(unsigned char)pkt.len : SIGTERM;
+		kill_requested = 1;
 		kill_session(&the_pty, sig);
 	}
 }
@@ -750,6 +829,8 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 	 * a re-attach based on a potentially stale ATCH_SESSION value. */
 	write_session_ppid(the_pty.pid);
 
+	setnonblocking(the_pty.fd);
+
 	/* Set up some signals. */
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGXFSZ, SIG_IGN);
@@ -773,6 +854,8 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 	/* Loop forever. */
 	while (1) {
 		int new_has_attached_client = 0;
+		struct timeval tv = { 1, 0 };
+		int blocked = output_blocked();
 
 		/* Re-initialize the file descriptor sets for select. */
 		FD_ZERO(&readfds);
@@ -787,25 +870,26 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 		if (waitattach) {
 			if (clients && clients->attached)
 				waitattach = 0;
-		} else {
+		} else if (!blocked) {
 			FD_SET(the_pty.fd, &readfds);
-			if (the_pty.fd > highest_fd)
-				highest_fd = the_pty.fd;
 		}
+		if (pty_input.len)
+			FD_SET(the_pty.fd, &writefds);
+		if (the_pty.fd > highest_fd)
+			highest_fd = the_pty.fd;
 
 		for (p = clients; p; p = p->next) {
-			FD_SET(p->fd, &readfds);
+			/* The program is not reading: leave further input
+			 ** where it is, but keep listening to others. */
+			if (!p->pushing || pty_input.len < INPUT_MAX)
+				FD_SET(p->fd, &readfds);
+			if (p->out.len)
+				FD_SET(p->fd, &writefds);
 			if (p->fd > highest_fd)
 				highest_fd = p->fd;
 
 			if (p->attached)
 				new_has_attached_client = 1;
-
-			if (p->replay) {
-				FD_SET(p->fd, &writefds);
-				if (p->fd > highest_fd)
-					highest_fd = p->fd;
-			}
 		}
 
 		/* chmod the socket if necessary. */
@@ -814,8 +898,10 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 			has_attached_client = new_has_attached_client;
 		}
 
-		/* Wait for something to happen. */
-		if (select(highest_fd + 1, &readfds, &writefds, NULL, NULL) < 0) {
+		/* Wait for something to happen. While we are not reading from
+		 ** the pty, check regularly if the program is still there. */
+		if (select(highest_fd + 1, &readfds, &writefds, NULL,
+			   blocked ? &tv : NULL) < 0) {
 			if (errno == EINTR || errno == EAGAIN)
 				continue;
 			exit(1);
@@ -830,15 +916,20 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 			if (FD_ISSET(p->fd, &readfds))
 				client_activity(p);
 		}
-		/* Drain pending scrollback replay for writable clients. */
+		/* Send pending output to writable clients. */
 		for (p = clients; p; p = next) {
 			next = p->next;
-			if (p->replay && FD_ISSET(p->fd, &writefds))
-				replay_drain(p);
+			if (FD_ISSET(p->fd, &writefds) &&
+			    queue_write(&p->out, p->fd) < 0)
+				drop_client(p);
 		}
+		/* Send pending input to the program. */
+		if (FD_ISSET(the_pty.fd, &writefds) &&
+		    queue_write(&pty_input, the_pty.fd) < 0)
+			queue_clear(&pty_input);
 		/* pty activity? */
 		if (FD_ISSET(the_pty.fd, &readfds))
-			pty_activity(s);
+			pty_activity();
 	}
 }
 
