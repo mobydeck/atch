@@ -710,6 +710,10 @@ int kill_main(int force)
 	int i;
 
 	signal(SIGPIPE, SIG_IGN);
+	/* When run from inside the session being killed, the session's SIGTERM
+	 ** reaches us too. Survive it so we can still escalate to SIGKILL. */
+	signal(SIGTERM, SIG_IGN);
+	signal(SIGHUP, SIG_IGN);
 
 	if (force) {
 		/* Skip the grace period — send SIGKILL immediately. */

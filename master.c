@@ -270,6 +270,18 @@ static void killpty(struct pty *pty, int sig)
 	kill(-pty->pid, sig);
 }
 
+/* Signal the whole session: the foreground job as well as the session's own
+** process. They are in different process groups when a shell is running a
+** job, and killing only the job would leave the session alive. */
+static void kill_session(struct pty *pty, int sig)
+{
+	pid_t pgrp = tcgetpgrp(pty->fd);
+
+	killpty(pty, sig);
+	if (pgrp != pty->pid)
+		kill(-pty->pid, sig);
+}
+
 /* Creates a new unix domain socket. */
 static int create_socket(char *name)
 {
@@ -621,7 +633,7 @@ static void client_activity(struct client *p)
 	/* Send a signal to the child process. */
 	else if (pkt.type == MSG_KILL) {
 		int sig = pkt.len ? (int)(unsigned char)pkt.len : SIGTERM;
-		killpty(&the_pty, sig);
+		kill_session(&the_pty, sig);
 	}
 }
 
