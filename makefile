@@ -69,4 +69,4 @@ $(archs):
 	mkdir -p release
 	$(MAKE) build-docker arch=$@ VERSION=$(VERSION)
 	export COPYFILE_DISABLE=true; \
-	tar --no-xattrs -czf ./release/atch-linux-$@.tgz README.md atch.1 -C ./build atch; \
+	tar --no-xattrs -czf ./release/atch-linux-$@.tgz README.md LICENSE atch.1 -C ./build atch; \

@@ -403,4 +403,8 @@ Existing scripts do not need to be updated.
 
 ## License
 
-GPL. Based on dtach by Ned T. Crigler.
+Free software under the GNU General Public License, version 3 or later
+(`GPL-3.0-or-later`). See [LICENSE](LICENSE).
+
+Based on [dtach](https://github.com/crigler/dtach), Copyright (C) 2001, 2004-2016
+Ned T. Crigler, which is licensed under the GPL, version 2 or later.
