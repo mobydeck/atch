@@ -3,5 +3,7 @@
 rm -rf ./build
 mkdir -p ./build
 
-BUILDDIR=./build make
+# -B: always compile. On a shared folder (Docker on macOS) the container can still
+# see object files the host has just deleted, and make would skip building them.
+BUILDDIR=./build make -B
 strip -s ./build/atch
