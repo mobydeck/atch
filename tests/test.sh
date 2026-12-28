@@ -1430,6 +1430,21 @@ else
     ok "replay: SKIP — python3 not available"
 fi
 
+# ── options after a legacy mode letter ───────────────────────────────────────
+
+run "$ATCH" -nqC 4k legacy-opts sleep 999
+assert_exit "legacy: -nqC 4k → exit 0" 0 "$rc"
+run "$ATCH" list
+assert_contains "legacy: -nqC 4k starts the session" "legacy-opts" "$out"
+run "$ATCH" -kq legacy-opts
+assert_exit "legacy: -kq → exit 0" 0 "$rc"
+assert_eq "legacy: -kq is quiet" "" "$out"
+run "$ATCH" -nx legacy-opts true
+assert_exit "legacy: -nx → exit 1" 1 "$rc"
+assert_contains "legacy: -nx names the option" "Invalid option '-x'" "$out"
+run "$ATCH" -aq
+assert_contains "legacy: -aq without a session" "No session was specified" "$out"
+
 # ── bash completion ──────────────────────────────────────────────────────────
 
 if command -v bash >/dev/null 2>&1; then

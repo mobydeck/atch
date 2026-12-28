@@ -1108,10 +1108,18 @@ int main(int argc, char **argv)
 	    argv[0][1] != '-') {
 		int mode = (*argv)[1];
 
-		++argv;
-		--argc;
 		if (mode == '?' || mode == 'h')
 			usage();
+		if ((*argv)[2] && strchr("aAcnNpkli", mode)) {
+			/* More options follow, as in "-nq". */
+			++*argv;
+			**argv = '-';
+			if (parse_options(&argc, &argv))
+				return 1;
+		} else {
+			++argv;
+			--argc;
+		}
 		if (mode == 'l')
 			return cmd_list(argc, argv);
 		if (mode == 'i')

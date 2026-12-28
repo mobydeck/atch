@@ -1,4 +1,3 @@
-#define HAVE_LIBUTIL 1
 #ifdef __APPLE__
 #define HAVE_UTIL_H 1
 #elif defined(__FreeBSD__)
@@ -9,7 +8,6 @@
 
 #define HAVE_SYS_IOCTL_H 1
 #define HAVE_SYS_RESOURCE_H 1
-#define HAVE_SYS_TIME_H 1
 #define HAVE_UNISTD_H 1
 
 #define PACKAGE_NAME "atch"
