@@ -111,6 +111,7 @@ enum
 	MSG_WINCH	= 3,
 	MSG_REDRAW	= 4,
 	MSG_KILL	= 5,
+	MSG_RENAME	= 6,	/* the name in pieces, then an empty one */
 };
 
 enum
@@ -207,6 +208,8 @@ int socket_with_chdir(char *path, int (*fn)(char *));
 int replay_session_log(int saved_errno);
 int check_attach_ancestry(int noerror);
 off_t find_tail_start(int fd, off_t size, int nlines);
+void resolve_session(const char *path, int innermost, char *out, size_t size);
+int rename_main(const char *newname);
 int attach_main(int noerror);
 int master_main(char **argv, int waitattach, int dontfork);
 int push_main(void);

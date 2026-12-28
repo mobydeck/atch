@@ -88,41 +88,106 @@ static int is_ancestor(pid_t ancestor_pid, pid_t child_pid)
 }
 
 /*
-** Read the session shell PID from '<sockpath>.ppid'.
-** Returns 0 if the file does not exist or cannot be read.
+** Read '<sockpath>.ppid', which the master writes when it starts the program:
+** the PID of the program and the path the session had at that time. The latter
+** is how the session's own environment refers to it, even once it is renamed.
+** Returns 0 if there is no such file.
 */
-static pid_t read_session_ppid(const char *sockpath)
+static pid_t read_session_id(const char *sockpath, char *origin, size_t size)
 {
-	char ppid_path[600];
+	char ppid_path[620];
 	FILE *f;
 	long pid = 0;
 
+	snprintf(origin, size, "%s", sockpath);
 	snprintf(ppid_path, sizeof(ppid_path), "%s.ppid", sockpath);
 	f = fopen(ppid_path, "r");
 	if (!f)
 		return 0;
 	if (fscanf(f, "%ld", &pid) != 1)
 		pid = 0;
+	else if (fgetc(f) == '\n') {
+		char line[600];
+
+		if (fgets(line, sizeof(line), f)) {
+			line[strcspn(line, "\n")] = '\0';
+			snprintf(origin, size, "%s", line);
+		}
+	}
 	fclose(f);
 	return (pid > 0) ? (pid_t)pid : 0;
 }
 
 /*
+** Find the session whose program is 'pid', or if that is 0, one that was
+** started as 'path'. With 'innermost', it also has to be a session that we are
+** running in. Looks in the directory of 'path'. Returns 1 if found.
+*/
+static int find_session(const char *path, pid_t pid, int innermost, char *out,
+			size_t size)
+{
+	const char *slash = strrchr(path, '/');
+	int dirlen = slash ? (int)(slash - path) : 0;
+	char dir[600], candidate[600], origin[600];
+	struct dirent *ent;
+	size_t len;
+	int found = 0;
+	pid_t p;
+	DIR *d;
+
+	snprintf(dir, sizeof(dir), "%.*s", dirlen, path);
+	d = opendir(slash ? (dirlen ? dir : "/") : ".");
+	if (!d)
+		return 0;
+	while (!found && (ent = readdir(d)) != NULL) {
+		len = strlen(ent->d_name);
+		if (len <= 5 || strcmp(ent->d_name + len - 5, ".ppid") != 0)
+			continue;
+		if (snprintf(candidate, sizeof(candidate), "%s%s%.*s", dir,
+			     slash ? "/" : "", (int)len - 5, ent->d_name) >=
+		    (int)sizeof(candidate))
+			continue;
+		p = read_session_id(candidate, origin, sizeof(origin));
+		if (!p || (pid ? p != pid : strcmp(origin, path) != 0))
+			continue;
+		if (innermost && !is_ancestor(p, getpid()))
+			continue;
+		snprintf(out, size, "%s", candidate);
+		found = 1;
+	}
+	closedir(d);
+	return found;
+}
+
+/*
+** Copy the current path of the session that SESSION_ENVVAR calls 'path' to
+** 'out'. It differs if the session was renamed. 'innermost' says that it is
+** the last one in the list, which is the only one that can be verified.
+*/
+void resolve_session(const char *path, int innermost, char *out, size_t size)
+{
+	char origin[600];
+	pid_t pid = read_session_id(path, origin, sizeof(origin));
+
+	if (!(pid && strcmp(origin, path) == 0 &&
+	      (!innermost || is_ancestor(pid, getpid()))) &&
+	    find_session(path, 0, innermost, out, size))
+		return;
+	snprintf(out, size, "%s", path);
+}
+
+/*
 ** Return 1 if the current process is genuinely running inside the session
-** whose socket path is 'sockpath'.
-**
-** The check reads '<sockpath>.ppid' (written by the master when it forks
-** the pty child) and tests whether that PID is an ancestor of the calling
-** process.  If the file is absent or the PID is no longer an ancestor,
-** the ATCH_SESSION variable is considered stale and the guard is skipped.
+** whose socket path is 'sockpath'. If there is no .ppid file or the PID in it
+** is not an ancestor, the ATCH_SESSION variable is considered stale and the
+** guard is skipped.
 */
 static int session_is_ancestor(const char *sockpath)
 {
-	pid_t shell_pid = read_session_ppid(sockpath);
+	char origin[600];
+	pid_t pid = read_session_id(sockpath, origin, sizeof(origin));
 
-	if (shell_pid <= 0)
-		return 0;	/* no .ppid file → assume stale */
-	return is_ancestor(shell_pid, getpid());
+	return pid && is_ancestor(pid, getpid());
 }
 
 /* ─────────────────────────────────────────────────────────────────────────── */
@@ -141,6 +206,8 @@ time_t session_start;
 
 /* What we have sent to the user's terminal. */
 static struct term_parser term;
+/* The program of the session we are attached to. */
+static pid_t session_pid;
 
 /* Undo the modes the session has set on the user's terminal. */
 static void leave_modes(void)
@@ -165,7 +232,13 @@ char const *clear_csi_data(void)
 /* Tell the user how the attachment ended, on a terminal in its usual state. */
 static void session_message(const char *what)
 {
-	char age[32];
+	char age[32], path[600];
+
+	/* It may have been renamed. */
+	if (session_pid && read_session_id(sockname, path, sizeof(path)) !=
+	    session_pid && find_session(sockname, session_pid, 0, path,
+					sizeof(path)))
+		sockname = strdup(path);
 
 	session_age(age, sizeof(age));
 	leave_modes();
@@ -594,18 +667,28 @@ int check_attach_ancestry(int noerror)
 {
 	const char *chain = getenv(SESSION_ENVVAR);
 	const char *innermost, *p;
-	size_t slen = strlen(sockname);
+	char current[600], origin[600];
+	size_t len;
+	int same;
 
 	if (!chain || !*chain)
 		return 0;
 
 	innermost = strrchr(chain, ':');
 	innermost = innermost ? innermost + 1 : chain;
-	if (!session_is_ancestor(innermost))
+	resolve_session(innermost, 1, current, sizeof(current));
+	if (!session_is_ancestor(current))
 		return 0;
 
+	read_session_id(sockname, origin, sizeof(origin));
+	len = strlen(origin);
 	for (p = chain; p; p = strchr(p, ':') ? strchr(p, ':') + 1 : NULL) {
-		if (strcspn(p, ":") != slen || strncmp(p, sockname, slen) != 0)
+		if (p == innermost)
+			same = strcmp(current, sockname) == 0;
+		else
+			same = strcspn(p, ":") == len &&
+			    strncmp(p, origin, len) == 0;
+		if (!same)
 			continue;
 		if (!noerror)
 			printf("%s: cannot attach to session '%s'"
@@ -666,6 +749,12 @@ int attach_main(int noerror)
 	}
 
 	clear_terminal();
+
+	{
+		char origin[600];
+
+		session_pid = read_session_id(sockname, origin, sizeof(origin));
+	}
 
 	/* Replay the on-disk log so the user sees full session history.
 	 ** Skip if already replayed by the error path (exited-session case). */
@@ -956,6 +1045,91 @@ int kill_main(int force)
 
 	printf("%s: session '%s' did not stop\n", progname, name);
 	return 1;
+}
+
+/* Does a session, running or not, use this path? */
+static int session_exists(const char *path)
+{
+	char log_path[620];
+	struct stat st;
+
+	snprintf(log_path, sizeof(log_path), "%s.log", path);
+	return lstat(path, &st) == 0 || lstat(log_path, &st) == 0;
+}
+
+/* Rename the session 'sockname', in the same directory. */
+int rename_main(const char *newname)
+{
+	const char *name = session_shortname();
+	char path[600], from[620], to[620];
+	size_t len = strlen(newname), n, i;
+	struct packet pkt;
+	int s;
+
+	if (!len || len > 200 || strpbrk(newname, "/:\n")) {
+		printf("%s: Invalid session name '%s'.\n", progname, newname);
+		return 1;
+	}
+	n = (size_t)(name - sockname);
+	if (n + len >= sizeof(path)) {
+		printf("%s: %s: %s\n", progname, newname,
+		       strerror(ENAMETOOLONG));
+		return 1;
+	}
+	snprintf(path, sizeof(path), "%.*s%s", (int)n, sockname, newname);
+	if (!session_exists(sockname)) {
+		printf("%s: session '%s' does not exist\n", progname, name);
+		return 1;
+	}
+	if (session_exists(path)) {
+		printf("%s: session '%s' already exists\n", progname, newname);
+		return 1;
+	}
+
+	s = connect_socket(sockname);
+	if (s < 0 && errno != ENOENT && errno != ECONNREFUSED) {
+		printf("%s: %s: %s\n", progname, sockname, strerror(errno));
+		return 1;
+	}
+	if (s >= 0) {
+		/* Running: its master has to do it. */
+		signal(SIGPIPE, SIG_IGN);
+		for (i = 0;; i += n) {
+			n = len - i < sizeof(pkt.u.buf) ? len - i :
+			    sizeof(pkt.u.buf);
+			memset(&pkt, 0, sizeof(pkt));
+			pkt.type = MSG_RENAME;
+			pkt.len = (unsigned char)n;
+			memcpy(pkt.u.buf, newname + i, n);
+			if (write_all(s, &pkt, sizeof(pkt)) < 0 || !n)
+				break;
+		}
+		for (i = 0; i < 200 && access(path, F_OK) != 0; i++)
+			usleep(10000);
+		close(s);
+		if (access(path, F_OK) != 0) {
+			printf("%s: session '%s' could not be renamed "
+			       "(sessions started before version 0.7 do not "
+			       "support it)\n", progname, name);
+			return 1;
+		}
+	} else {
+		static const char *suffix[] = { "", ".log", ".ppid" };
+
+		for (i = 0; i < 3; i++) {
+			snprintf(from, sizeof(from), "%s%s", sockname, suffix[i]);
+			snprintf(to, sizeof(to), "%s%s", path, suffix[i]);
+			if (rename(from, to) < 0 && errno != ENOENT) {
+				printf("%s: %s: %s\n", progname, from,
+				       strerror(errno));
+				return 1;
+			}
+		}
+	}
+	if (!quiet)
+		printf("%s: session '%s' renamed to '%s'\n", progname, name,
+		       newname);
+	return 0;
 }
 
 /* Remove the PID file a crashed master left next to its socket. */

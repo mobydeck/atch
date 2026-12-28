@@ -501,6 +501,7 @@ static int cmd_current(void)
 {
 	const char *chain = getenv(SESSION_ENVVAR);
 	char *copy, *seg, *colon;
+	char path[600];
 	const char *name;
 	int first;
 
@@ -517,10 +518,12 @@ static int cmd_current(void)
 		colon = strchr(seg, ':');
 		if (colon)
 			*colon = '\0';
-		name = strrchr(seg, '/');
+		/* It may have been renamed. */
+		resolve_session(seg, !colon, path, sizeof(path));
+		name = strrchr(path, '/');
 		if (!first)
 			printf(" > ");
-		printf("%s", name ? name + 1 : seg);
+		printf("%s", name ? name + 1 : path);
 		first = 0;
 		if (!colon)
 			break;
@@ -651,6 +654,41 @@ static int cmd_kill(int argc, char **argv)
 	return kill_main(force);
 }
 
+/* Use the session we are running in. */
+static int current_session(void)
+{
+	const char *chain = getenv(SESSION_ENVVAR);
+	const char *last;
+	char path[600];
+
+	if (!chain || !*chain) {
+		printf("%s: No session was specified.\n", progname);
+		printf("Try '%s --help' for more information.\n", progname);
+		return 1;
+	}
+	last = strrchr(chain, ':');
+	resolve_session(last ? last + 1 : chain, 1, path, sizeof(path));
+	sockname = strdup(path);
+	return !sockname;
+}
+
+/* atch rename [<session>] <new name> */
+static int cmd_rename(int argc, char **argv)
+{
+	if (argc == 2) {
+		if (consume_session(&argc, &argv))
+			return 1;
+	} else if (argc == 1) {
+		if (current_session())
+			return 1;
+	} else {
+		printf("%s: Invalid number of arguments.\n", progname);
+		printf("Try '%s --help' for more information.\n", progname);
+		return 1;
+	}
+	return rename_main(argv[0]);
+}
+
 /* atch clear <session> — truncate the on-disk session log */
 static int cmd_clear(int argc, char **argv)
 {
@@ -664,26 +702,8 @@ static int cmd_clear(int argc, char **argv)
 	if (argc > 0) {
 		if (consume_session(&argc, &argv))
 			return 1;
-	} else {
-		const char *chain = getenv(SESSION_ENVVAR);
-		const char *last;
-		char *copy;
-
-		if (!chain || !*chain) {
-			printf("%s: No session was specified.\n", progname);
-			printf("Try '%s --help' for more information.\n",
-			       progname);
-			return 1;
-		}
-		last = strrchr(chain, ':');
-		/* getenv() returns a pointer into the environment block; sockname
-		** is char* and other code paths assume it's owned writable storage.
-		** Duplicate so we never cast away const or risk mutating env. */
-		copy = strdup(last ? last + 1 : chain);
-		if (!copy)
-			return 1;
-		sockname = copy;
-	}
+	} else if (current_session())
+		return 1;
 	if (argc > 0) {
 		printf("%s: Invalid number of arguments.\n", progname);
 		printf("Try '%s --help' for more information.\n", progname);
@@ -1018,6 +1038,8 @@ static void usage(void)
 	       "  rm      [-a] [<session>]"
 	       "\t\tRemove stale/exited session(s)\n"
 	       "    -a\t\t\t\tRemove all stale and exited sessions\n"
+	       "  rename  [<session>] <name>"
+	       "\t\tRename a session (default: the current one)\n"
 	       "  current\t\t\t\tPrint current session name\n"
 	       "\n"
 	       "Options:\n"
@@ -1213,6 +1235,8 @@ int main(int argc, char **argv)
 		return cmd_log(argc, argv, 10);
 	if (is_cmd(cmd, "log", NULL, NULL))
 		return cmd_log(argc, argv, -1);
+	if (is_cmd(cmd, "rename", NULL, NULL))
+		return cmd_rename(argc, argv);
 	if (is_cmd(cmd, "rm", NULL, NULL))
 		return cmd_rm(argc, argv);
 

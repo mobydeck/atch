@@ -125,7 +125,7 @@ fd_leak() (
 background fd-leak fd_leak
 if command -v python3 >/dev/null 2>&1; then
     export PYTHONDONTWRITEBYTECODE=1
-    for name in replay clients; do
+    for name in replay clients sessions; do
         background "$name" python3 "$TESTS_DIR/test_$name.py" "$ATCH"
     done
 fi
@@ -1421,7 +1421,7 @@ else
 fi
 
 if command -v python3 >/dev/null 2>&1; then
-    for name in replay clients; do
+    for name in replay clients sessions; do
         wait_for_background "$name"
         fold_tap "" "$(cat "$TESTDIR/$name.out")"
         assert_exit "$name: tests finished" 0 "$rc"

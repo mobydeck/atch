@@ -69,6 +69,9 @@ struct client {
 	/* The packet being received, and how much of it has arrived. */
 	struct packet pkt;
 	size_t pkt_len;
+	/* The new name for the session, while it is being received. */
+	char newname[256];
+	size_t newname_len;
 };
 
 /* The list of connected clients. */
@@ -184,19 +187,22 @@ static int open_log(const char *path)
 	return log_fd;
 }
 
-/* Write the pty-child PID to <sockname>.ppid for ancestry verification. */
+/* Write the pty-child PID and our path to <sockname>.ppid, see
+** read_session_id(). */
 static void write_session_ppid(pid_t pid)
 {
 	char ppid_path[600];
 	int fd;
-	char buf[32];
+	char buf[700];
 	int len;
 
 	snprintf(ppid_path, sizeof(ppid_path), "%s.ppid", sockname);
 	fd = open(ppid_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	if (fd < 0)
 		return;
-	len = snprintf(buf, sizeof(buf), "%d\n", (int)pid);
+	len = snprintf(buf, sizeof(buf), "%d\n%s\n", (int)pid, sockname);
+	if (len >= (int)sizeof(buf))	/* do without the path */
+		len = snprintf(buf, sizeof(buf), "%d\n", (int)pid);
 	write(fd, buf, (size_t)len);
 	close(fd);
 }
@@ -703,6 +709,55 @@ static void control_activity(int s)
 	*(p->pprev) = p;
 }
 
+/* Give the session a new name, unless that is taken. */
+static void rename_session(const char *newname)
+{
+	static const char *suffix[] = { ".log", ".ppid", "" };
+	const char *slash = strrchr(sockname, '/');
+	int dirlen = slash ? (int)(slash - sockname) + 1 : 0;
+	char *path, from[620], to[620];
+	struct stat st;
+	sigset_t block, old;
+	int i;
+
+	if (!*newname || strpbrk(newname, "/:\n") ||
+	    dirlen + strlen(newname) >= 600 || strlen(sockname) >= 600)
+		return;
+	path = malloc((size_t)dirlen + strlen(newname) + 1);
+	if (!path)
+		return;
+	sprintf(path, "%.*s%s", dirlen, sockname, newname);
+	snprintf(to, sizeof(to), "%s.log", path);
+	if (lstat(path, &st) == 0 || lstat(to, &st) == 0) {
+		free(path);
+		return;
+	}
+
+	/* cleanup_session() needs to know the right name. The socket goes
+	 ** last, that is what the client is waiting for. */
+	sigemptyset(&block);
+	sigaddset(&block, SIGINT);
+	sigaddset(&block, SIGTERM);
+	sigprocmask(SIG_BLOCK, &block, &old);
+	for (i = 0; i < 3; i++) {
+		snprintf(from, sizeof(from), "%s%s", sockname, suffix[i]);
+		snprintf(to, sizeof(to), "%s%s", path, suffix[i]);
+		if (rename(from, to) < 0 && !*suffix[i])
+			break;
+	}
+	if (i == 3) {
+		sockname = path;
+	} else {		/* put the others back */
+		while (i-- > 0) {
+			snprintf(from, sizeof(from), "%s%s", path, suffix[i]);
+			snprintf(to, sizeof(to), "%s%s", sockname, suffix[i]);
+			rename(from, to);
+		}
+		free(path);
+	}
+	sigprocmask(SIG_SETMASK, &old, NULL);
+}
+
 /* Process activity from a client. */
 static void client_activity(struct client *p)
 {
@@ -784,6 +839,20 @@ static void client_activity(struct client *p)
 		/* Send a WINCH signal to the program. */
 		else if (method == REDRAW_WINCH) {
 			killpty(&the_pty, SIGWINCH);
+		}
+	}
+
+	/* Rename the session. */
+	else if (pkt.type == MSG_RENAME) {
+		if (pkt.len > sizeof(pkt.u.buf) ||
+		    p->newname_len + pkt.len >= sizeof(p->newname))
+			return;
+		memcpy(p->newname + p->newname_len, pkt.u.buf, pkt.len);
+		p->newname_len += pkt.len;
+		p->newname[p->newname_len] = '\0';
+		if (!pkt.len) {
+			rename_session(p->newname);
+			p->newname_len = 0;
 		}
 	}
 
