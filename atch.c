@@ -57,14 +57,30 @@ const char *session_shortname(void)
 /* Returns the directory where session sockets are stored. */
 void get_session_dir(char *buf, size_t size)
 {
-	const char *dir_env = getenv("ATCH_SESSION_DIR");
 	const char *home = getenv("HOME");
 	const char *base = strrchr(progname, '/');
+	const char *dir;
+	char envname[140];
 	struct passwd *pw;
+	size_t len;
 
-	/* Allow override via ATCH_SESSION_DIR environment variable. */
-	if (dir_env && *dir_env) {
-		snprintf(buf, size, "%s", dir_env);
+	/* NAME_SESSION_DIR overrides the default. */
+	snprintf(envname, sizeof(envname), "%s_DIR", session_envvar);
+	dir = getenv(envname);
+	if (dir && *dir) {
+		len = strlen(dir);
+		while (len > 1 && dir[len - 1] == '/')
+			len--;
+		/* A colon would not work in the list of enclosing sessions. */
+		if (*dir != '/' || len == 1 || len >= size ||
+		    strchr(dir, ':')) {
+			printf("%s: %s must be an absolute path without "
+			       "colons, shorter than %d characters\n",
+			       progname, envname, (int)size);
+			exit(1);
+		}
+		memcpy(buf, dir, len);
+		buf[len] = '\0';
 		return;
 	}
 
@@ -349,8 +365,7 @@ static void expand_sockname(void)
 		return;
 
 	get_session_dir(dir, sizeof(dir));
-	slash = strrchr(dir, '/');
-	if (slash) {
+	for (slash = strchr(dir + 1, '/'); slash; slash = strchr(slash + 1, '/')) {
 		*slash = '\0';
 		mkdir(dir, 0700);
 		*slash = '/';
