@@ -437,6 +437,7 @@ static ssize_t read_kbd(unsigned char *buf, size_t size)
 static void process_kbd(int s, const unsigned char *buf, size_t len)
 {
 	struct packet packet, *pkt = &packet;
+	int lines = replay_lines + 1;
 	size_t n;
 
 	memset(pkt, 0, sizeof(*pkt));
@@ -458,6 +459,7 @@ static void process_kbd(int s, const unsigned char *buf, size_t len)
 		/* Tell the master that we are returning. */
 		pkt->type = MSG_ATTACH;
 		pkt->len = 0;	/* normal ring replay on resume */
+		memcpy(pkt->u.buf, &lines, sizeof(lines));
 		write_packet_or_fail(s, pkt);
 
 		/* We would like a redraw, too. */
@@ -535,9 +537,23 @@ int replay_session_log(int saved_errno)
 
 	clear_terminal();
 	{
-		unsigned char rbuf[BUFSIZE], out[BUFSIZE + TERM_EXTRA];
+		unsigned char rbuf[BUFSIZE], out[2 * TERM_EXTRA + BUFSIZE];
+		struct term_parser past = { 0 };
+		off_t start = 0;
 		ssize_t n;
 
+		if (replay_lines >= 0) {
+			start = find_tail_start(logfd, lseek(logfd, 0, SEEK_END),
+						replay_lines);
+			term_scan(&past, logfd, start);
+			n = pread(logfd, rbuf, sizeof(rbuf), start);
+			if (n > 0)
+				start += (off_t)term_skip(&past, rbuf, (size_t)n);
+			write_all(1, out, term_feed(&term, rbuf,
+						    term_restore(&past, rbuf),
+						    out));
+		}
+		lseek(logfd, start, SEEK_SET);
 		while ((n = read(logfd, rbuf, sizeof(rbuf))) > 0)
 			if (write_all(1, out, term_feed(&term, rbuf, (size_t)n,
 							out)) < 0)
@@ -606,6 +622,7 @@ int attach_main(int noerror)
 	struct packet pkt;
 	unsigned char buf[BUFSIZE];
 	fd_set readfds;
+	int lines = replay_lines + 1;
 	int s;
 
 	/* Refuse to attach to any session in our ancestry chain (catches both
@@ -725,6 +742,7 @@ int attach_main(int noerror)
 	memset(&pkt, 0, sizeof(struct packet));
 	pkt.type = MSG_ATTACH;
 	pkt.len = skip_ring;
+	memcpy(pkt.u.buf, &lines, sizeof(lines));
 	write_packet_or_fail(s, &pkt);
 
 	/* We would like a redraw, too. */

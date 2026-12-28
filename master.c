@@ -513,12 +513,13 @@ static void drop_client(struct client *p)
 	free(p);
 }
 
-/* Queue the scrollback for client p. */
-static int queue_replay(struct client *p)
+/* Queue the scrollback for client p, or only its last 'lines' lines if that
+** is not negative. */
+static int queue_replay(struct client *p, int lines)
 {
 	struct term_parser past = scrollback_past, filter = { 0 };
 	unsigned char modes[TERM_EXTRA], *ring, *out;
-	size_t first = SCROLLBACK_SIZE - scrollback_head, n, skip;
+	size_t first = SCROLLBACK_SIZE - scrollback_head, n, skip = 0;
 	int ret = -1;
 
 	ring = malloc(SCROLLBACK_SIZE);
@@ -530,7 +531,13 @@ static int queue_replay(struct client *p)
 		memcpy(ring, scrollback_buf + scrollback_head, first);
 		memcpy(ring + first, scrollback_buf, scrollback_len - first);
 
-		skip = term_skip(&past, ring, scrollback_len);
+		if (lines >= 0) {
+			for (skip = scrollback_len; skip > 0; skip--)
+				if (ring[skip - 1] == '\n' && lines-- == 0)
+					break;
+			term_feed(&past, ring, skip, NULL);
+		}
+		skip += term_skip(&past, ring + skip, scrollback_len - skip);
 		n = term_feed(&filter, modes, term_restore(&past, modes), out);
 		n += term_feed(&filter, ring + skip, scrollback_len - skip,
 			       out + n);
@@ -553,7 +560,7 @@ static int send_output(struct client *p, const unsigned char *buf, size_t len)
 	queue_clear(&p->out);
 	if (queue_add(&p->out, (const unsigned char *)"\030", 1) < 0)
 		return -1;
-	return queue_replay(p);
+	return queue_replay(p, -1);
 }
 
 /* The program has ended. Give clients a chance to receive the last of its
@@ -701,6 +708,7 @@ static void client_activity(struct client *p)
 {
 	ssize_t len;
 	struct packet pkt;
+	int lines;
 
 	/* Read the activity. */
 	len = read(p->fd, (char *)&p->pkt + p->pkt_len,
@@ -733,8 +741,9 @@ static void client_activity(struct client *p)
 		p->attached = 1;
 		/* Skip the replay if the client has loaded the log. Without
 		 ** logging, all it can have found is that of an older session. */
+		memcpy(&lines, pkt.u.buf, sizeof(lines));
 		if ((!pkt.len || log_fd < 0) &&
-		    (queue_replay(p) < 0 || queue_write(&p->out, p->fd) < 0))
+		    (queue_replay(p, lines - 1) < 0 || queue_write(&p->out, p->fd) < 0))
 			drop_client(p);
 	} else if (pkt.type == MSG_DETACH) {
 		p->attached = 0;

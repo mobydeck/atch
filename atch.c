@@ -182,6 +182,31 @@ static int parse_size(const char *s, size_t *out)
 	return 0;
 }
 
+/* Parse a number of lines. Returns 0 on success, 1 on error (message already
+** printed). */
+static int parse_lines(const char *s, int *out)
+{
+	char *end;
+	long v;
+
+	errno = 0;
+	v = s ? strtol(s, &end, 10) : -1;
+	if (!s) {
+		printf("%s: -n requires an argument\n", progname);
+	} else if (*s < '0' || *s > '9' || *end || errno || v >= INT_MAX) {
+		printf("%s: Invalid number of lines '%s'.\n", progname, s);
+	} else {
+		*out = (int)v;
+		return 0;
+	}
+	printf("Try '%s --help' for more information.\n", progname);
+	return 1;
+}
+
+int replay_lines = -1;
+/* Whether -n is an option of the current command. */
+static int allow_lines;
+
 /*
 ** Parse option flags from argv/argc. Stops at '--' or a non-option argument.
 ** Returns 0 on success, 1 on error (message already printed).
@@ -291,6 +316,15 @@ static int parse_options(int *argc, char ***argv)
 					       "information.\n", progname);
 					return 1;
 				}
+				break;
+			} else if (*p == 'n' && allow_lines) {
+				if (!p[1]) {
+					++(*argv);
+					--(*argc);
+				}
+				if (parse_lines(p[1] ? p + 1 : *argc < 1 ? NULL :
+						(*argv)[0], &replay_lines))
+					return 1;
 				break;
 			} else {
 				printf("%s: Invalid option '-%c'\n",
@@ -500,6 +534,7 @@ static int cmd_current(void)
 /* atch attach <session> — strict attach, fail if missing */
 static int cmd_attach(int argc, char **argv)
 {
+	allow_lines = 1;
 	if (parse_options(&argc, &argv))
 		return 1;
 	if (consume_session(&argc, &argv))
@@ -523,6 +558,7 @@ static int cmd_attach(int argc, char **argv)
 /* atch new <session> [cmd...] — create session and attach */
 static int cmd_new(int argc, char **argv)
 {
+	allow_lines = 1;
 	if (parse_options(&argc, &argv))
 		return 1;
 	if (consume_session(&argc, &argv))
@@ -684,7 +720,7 @@ static int cmd_clear(int argc, char **argv)
 
 /* Scan log fd backward and return the byte offset to seek to before
 ** printing the last nlines lines of output. */
-static off_t find_tail_start(int fd, off_t size, int nlines)
+off_t find_tail_start(int fd, off_t size, int nlines)
 {
 	char buf[BUFSIZE];
 	int count = 0;
@@ -803,49 +839,52 @@ static void follow_log(int fd, struct term_parser *term)
 	}
 }
 
-/* atch tail [-f] [-n N] <session> — print last N lines of session log */
-static int cmd_tail(int argc, char **argv)
+/* Parse the options of log and tail. */
+static int log_options(int *argc, char ***argv, int *follow, int *nlines)
 {
-	int follow = 0, nlines = 10;
+	while (*argc >= 1 && (*argv)[0][0] == '-' && (*argv)[0][1]) {
+		const char *arg = (*argv)[0];
+
+		++(*argv);
+		--(*argc);
+		if (strcmp(arg, "-f") == 0) {
+			*follow = 1;
+		} else if (strcmp(arg, "-n") == 0) {
+			if (parse_lines(*argc < 1 ? NULL : (*argv)[0], nlines))
+				return 1;
+			++(*argv);
+			--(*argc);
+		} else if (strncmp(arg, "-n", 2) == 0) {
+			if (parse_lines(arg + 2, nlines))
+				return 1;
+		} else {
+			printf("%s: Invalid option '%s'\n", progname, arg);
+			printf("Try '%s --help' for more information.\n",
+			       progname);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* atch log [-f] [-n N] <session> — print the session log
+** atch tail [-f] [-n N] <session> — print its last N lines (default 10)
+** nlines is -1 for the whole log. */
+static int cmd_log(int argc, char **argv, int nlines)
+{
 	struct term_parser parser = { 0 }, *term = isatty(1) ? &parser : NULL;
+	int follow = 0;
 	char log_path[600];
 	unsigned char rbuf[BUFSIZE];
 	off_t size, start;
 	ssize_t n;
 	int fd;
 
-	/* Parse -f and -n N (also -nN) before the session name */
-	while (argc >= 1 && argv[0][0] == '-' && argv[0][1] != '\0') {
-		if (strcmp(argv[0], "-f") == 0) {
-			follow = 1;
-			argc--;
-			argv++;
-		} else if (strcmp(argv[0], "-n") == 0) {
-			if (argc < 2) {
-				printf("%s: -n requires an argument\n", progname);
-				printf("Try '%s --help' for more information.\n",
-				       progname);
-				return 1;
-			}
-			nlines = atoi(argv[1]);
-			argc -= 2;
-			argv += 2;
-		} else if (strncmp(argv[0], "-n", 2) == 0 &&
-			   argv[0][2] != '\0') {
-			nlines = atoi(argv[0] + 2);
-			argc--;
-			argv++;
-		} else {
-			printf("%s: Invalid option '%s'\n", progname, argv[0]);
-			printf("Try '%s --help' for more information.\n",
-			       progname);
-			return 1;
-		}
-	}
-	if (nlines < 1)
-		nlines = 1;
-
+	if (log_options(&argc, &argv, &follow, &nlines))
+		return 1;
 	if (consume_session(&argc, &argv))
+		return 1;
+	if (log_options(&argc, &argv, &follow, &nlines))
 		return 1;
 	if (argc > 0) {
 		printf("%s: Invalid number of arguments.\n", progname);
@@ -867,10 +906,11 @@ static int cmd_tail(int argc, char **argv)
 
 	size = lseek(fd, 0, SEEK_END);
 	if (size > 0) {
-		start = find_tail_start(fd, size, nlines);
+		start = nlines < 0 ? 0 : find_tail_start(fd, size, nlines);
 		lseek(fd, start, SEEK_SET);
 		while ((n = read(fd, rbuf, sizeof(rbuf))) > 0)
-			print_log(term, rbuf, (size_t)n);
+			if (print_log(term, rbuf, (size_t)n) < 0)
+				break;
 	}
 
 	if (follow)
@@ -919,6 +959,7 @@ static int cmd_open(char *session, int argc, char **argv)
 {
 	sockname = session;
 	expand_sockname();
+	allow_lines = 1;
 	if (parse_options(&argc, &argv))
 		return 1;
 	argv = use_shell_if_no_cmd(argc, argv);
@@ -967,10 +1008,12 @@ static void usage(void)
 	       "    -f, --force\t\t\tSkip grace period, send SIGKILL immediately\n"
 	       "  clear   [<session>]"
 	       "\t\t\tTruncate the session log\n"
+	       "  log     [-f] [-n N] <session>"
+	       "\tPrint the session log\n"
 	       "  tail    [-f] [-n N] <session>"
 	       "\tPrint last N lines of session log\n"
 	       "    -f\t\t\t\tFollow log output\n"
-	       "    -n <lines>\t\t\tNumber of lines (default 10)\n"
+	       "    -n <lines>\t\t\tLast lines only (default for tail: 10)\n"
 	       "  list    [-a]\t\t\t\tList sessions (-a includes exited)\n"
 	       "  rm      [-a] [<session>]"
 	       "\t\tRemove stale/exited session(s)\n"
@@ -986,6 +1029,8 @@ static void usage(void)
 	       "  -q\t\tSuppress messages\n"
 	       "  -t\t\tDisable VT100 assumptions\n"
 	       "  -C <size>\tLog cap: 0=disable, e.g. 128k, 4m (default 1m)\n"
+	       "  -n <lines>\tWhen attaching, after the command or session name:\n"
+	       "\t\treplay only the last lines of the history\n"
 	       "\nURL: " PACKAGE_URL "\n\n",
 	       PACKAGE_VERSION, __DATE__, __TIME__);
 	exit(0);
@@ -1089,6 +1134,7 @@ int main(int argc, char **argv)
 			return kill_main(0);
 		}
 
+		allow_lines = mode == 'a' || mode == 'A' || mode == 'c';
 		if (parse_options(&argc, &argv))
 			return 1;
 		if (mode != 'a')
@@ -1164,7 +1210,9 @@ int main(int argc, char **argv)
 	if (is_cmd(cmd, "clear", NULL, NULL))
 		return cmd_clear(argc, argv);
 	if (is_cmd(cmd, "tail", NULL, NULL))
-		return cmd_tail(argc, argv);
+		return cmd_log(argc, argv, 10);
+	if (is_cmd(cmd, "log", NULL, NULL))
+		return cmd_log(argc, argv, -1);
 	if (is_cmd(cmd, "rm", NULL, NULL))
 		return cmd_rm(argc, argv);
 

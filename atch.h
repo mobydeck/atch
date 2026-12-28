@@ -94,6 +94,8 @@
 extern char *progname, *sockname;
 extern int detach_char, no_suspend, redraw_method, clear_method, no_ansiterm, quiet;
 extern size_t log_max_size;
+/* Lines of history to replay on attach, -1 for all. */
+extern int replay_lines;
 extern struct termios orig_term;
 extern int dont_have_tty;
 extern time_t session_start;
@@ -104,7 +106,7 @@ const char *session_shortname(void);
 enum
 {
 	MSG_PUSH	= 0,
-	MSG_ATTACH	= 1,
+	MSG_ATTACH	= 1,	/* buf: an int, lines to replay + 1; 0 for all */
 	MSG_DETACH	= 2,
 	MSG_WINCH	= 3,
 	MSG_REDRAW	= 4,
@@ -140,6 +142,8 @@ struct packet
 };
 _Static_assert(sizeof(((struct packet *)0)->u.buf) <= 255,
 	"packet buffer must fit in uint8_t length");
+/* Running sessions have to understand newer clients, and the reverse. */
+_Static_assert(sizeof(struct packet) == 10, "packet size must not change");
 
 /*
 ** The master sends a simple stream of text to the attaching clients, without
@@ -202,6 +206,7 @@ int socket_with_chdir(char *path, int (*fn)(char *));
 
 int replay_session_log(int saved_errno);
 int check_attach_ancestry(int noerror);
+off_t find_tail_start(int fd, off_t size, int nlines);
 int attach_main(int noerror);
 int master_main(char **argv, int waitattach, int dontfork);
 int push_main(void);
