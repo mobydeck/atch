@@ -535,7 +535,8 @@ static void control_activity(int s)
 	fd = accept(s, NULL, NULL);
 	if (fd < 0)
 		return;
-	else if (setnonblocking(fd) < 0) {
+	else if (fd >= FD_SETSIZE || setnonblocking(fd) < 0) {
+		/* select() cannot handle descriptors past FD_SETSIZE. */
 		close(fd);
 		return;
 	}
