@@ -21,8 +21,11 @@
 */
 #include "atch.h"
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/sysctl.h>
+#endif
+#ifdef __FreeBSD__
+#include <sys/user.h>
 #endif
 
 /* The pty struct - The pty information is stored here. */
@@ -414,13 +417,18 @@ static int ignores_sigterm(pid_t pid)
 			break;
 	fclose(f);
 	return (ignored >> (SIGTERM - 1)) & 1;
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || defined(__FreeBSD__)
 	int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
 	struct kinfo_proc info;
 	size_t size = sizeof(info);
 
-	return sysctl(mib, 4, &info, &size, NULL, 0) == 0 && size > 0 &&
-	    (info.kp_proc.p_sigignore & sigmask(SIGTERM));
+	if (sysctl(mib, 4, &info, &size, NULL, 0) < 0 || size == 0)
+		return 0;
+#ifdef __APPLE__
+	return (info.kp_proc.p_sigignore & sigmask(SIGTERM)) != 0;
+#else
+	return sigismember(&info.ki_sigignore, SIGTERM) == 1;
+#endif
 #else
 	(void)pid;
 	return 0;

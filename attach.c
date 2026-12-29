@@ -34,7 +34,8 @@
 /*
 ** Return the parent PID of 'pid'.
 ** Returns 0 on failure (pid not found or permission denied).
-** Portable across Linux (/proc) and macOS (libproc / sysctl).
+** Portable across Linux (/proc), macOS (libproc) and FreeBSD (sysctl, since
+** /proc is usually not mounted there).
 */
 #ifdef __APPLE__
 #include <libproc.h>
@@ -46,6 +47,19 @@ static pid_t get_parent_pid(pid_t pid)
 			 &info, sizeof(info)) <= 0)
 		return 0;
 	return (pid_t)info.pbi_ppid;
+}
+#elif defined(__FreeBSD__)
+#include <sys/sysctl.h>
+#include <sys/user.h>
+static pid_t get_parent_pid(pid_t pid)
+{
+	int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+	struct kinfo_proc info;
+	size_t size = sizeof(info);
+
+	if (sysctl(mib, 4, &info, &size, NULL, 0) < 0 || size == 0)
+		return 0;
+	return info.ki_ppid;
 }
 #else
 static pid_t get_parent_pid(pid_t pid)
@@ -806,7 +820,7 @@ int attach_main(int noerror)
 	/* Set raw mode. */
 	cur_term.c_iflag &=
 	    ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL);
-	cur_term.c_iflag &= ~(IXON | IXOFF);
+	cur_term.c_iflag &= ~(IXON | IXOFF | IMAXBEL);
 	cur_term.c_oflag &= ~(OPOST);
 	cur_term.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
 	cur_term.c_cflag &= ~(CSIZE | PARENB);

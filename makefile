@@ -10,6 +10,10 @@ ifeq ($(UNAME_S),Darwin)
 else
   STATIC_FLAG = -static
 endif
+# FreeBSD comes with clang, as cc.
+ifeq ($(UNAME_S),FreeBSD)
+  CC = cc
+endif
 
 OBJ = attach.o master.o term.o atch.o
 SRC = attach.c master.c term.c atch.c
@@ -85,7 +89,7 @@ test: build-docker
 		sh /src/tests/test.sh /src/build/atch
 
 .PHONY: release
-release: man $(archs)
+release: man $(archs) release-freebsd
 
 # One binary for Apple silicon and Intel. This needs the Xcode command line tools,
 # so releases can only be built on macOS.
@@ -108,6 +112,32 @@ endif
 release-macos: man macos
 	export COPYFILE_DISABLE=true; \
 	tar --no-xattrs -czf ./release/atch-macos-universal.tgz README.md LICENSE atch.1 completions/atch.bash -C ./release/macos atch
+
+# Static binaries for FreeBSD, cross-compiled in a container.
+freebsd_archs = amd64 arm64
+
+.PHONY: freebsd
+freebsd:
+	docker build -t $(IMAGE):freebsd -f freebsd.dockerfile .
+	docker run --rm -v "$$PWD":/src -w /src $(IMAGE):freebsd \
+		make VERSION=$(VERSION) $(freebsd_archs:%=freebsd-%)
+
+# These run in the container.
+freebsd-amd64: freebsd_cpu = x86_64
+freebsd-arm64: freebsd_cpu = aarch64
+.PHONY: $(freebsd_archs:%=freebsd-%)
+$(freebsd_archs:%=freebsd-%):
+	mkdir -p release/$@
+	clang --target=$(freebsd_cpu)-unknown-freebsd$$FREEBSD \
+		--sysroot=/freebsd/$(@:freebsd-%=%) -fuse-ld=lld \
+		$(CFLAGS) -g0 -static -s -o release/$@/atch $(LDFLAGS) $(SRC) $(LIBS)
+
+.PHONY: release-freebsd
+release-freebsd: man freebsd
+	export COPYFILE_DISABLE=true; \
+	for arch in $(freebsd_archs); do \
+		tar --no-xattrs -czf ./release/atch-freebsd-$$arch.tgz README.md LICENSE atch.1 completions/atch.bash -C ./release/freebsd-$$arch atch || exit 1; \
+	done
 
 $(archs):
 	mkdir -p release

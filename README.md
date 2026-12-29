@@ -59,8 +59,8 @@ atch kill sync           # stop it
 - **Easy housekeeping.** List, rename, kill and clean up sessions, with tab
   completion for bash and zsh.
 - **Safe nesting.** A session inside a session works; attaching to yourself is refused.
-- **Small.** On Linux, one static binary with no dependencies, built from a few C
-  files that you can read yourself.
+- **Small.** On Linux and FreeBSD, one static binary with no dependencies, built
+  from a few C files that you can read yourself.
 
 ## How it compares
 
@@ -107,7 +107,20 @@ It is not notarized by Apple. If you download it with a browser instead of `curl
 macOS refuses to run it until you allow it with
 `xattr -d com.apple.quarantine atch`.
 
-The Linux and macOS archives also contain the manual page (`atch.1`) and the
+### FreeBSD
+
+The release binaries are static and run on FreeBSD 14.5 or later, on x86-64 and
+arm64:
+
+```sh
+arch=$(uname -m)
+fetch -o atch.tgz https://github.com/mobydeck/atch/releases/latest/download/atch-freebsd-${arch}.tgz
+tar -xzf atch.tgz atch
+mv atch /usr/local/bin/        # as root
+rm -f atch.tgz
+```
+
+All archives also contain the manual page (`atch.1`) and the
 [shell completion](#shell-completion).
 
 ### From source
@@ -130,8 +143,8 @@ under `/usr/local`.
   same kind of musl binary as the releases, using an Alpine container.
 - **macOS:** install the Xcode command line tools (`xcode-select --install`).
   The binary is linked dynamically.
-- **FreeBSD:** install `gmake` and run `gmake CC=cc`. FreeBSD is not covered by
-  the automated tests.
+- **FreeBSD:** install GNU make (`pkg install gmake`) and use `gmake` instead of
+  `make`. It uses the compiler of the base system and links statically.
 - **Another compiler:** the makefile calls `gcc`; use `make CC=cc` if yours has
   another name.
 
@@ -520,9 +533,10 @@ like `vim` or `htop` that also erase the terminal.
 
 `atch` opens pseudo-terminals, listens on Unix sockets and forwards bytes. These are
 system calls, and C maps to them directly: no runtime, no framework, no interpreter
-to start. The release binaries are linked statically against
+to start. The Linux release binaries are linked statically against
 [musl libc](https://musl.libc.org/), so you can copy the one file to any Linux
-machine, from a bare container to an old server, and it runs.
+machine, from a bare container to an old server, and it runs. The FreeBSD ones are
+static too.
 
 ## Backward compatibility
 

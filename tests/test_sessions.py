@@ -71,6 +71,7 @@ check("start does not accept -n", b"Invalid option" in out, out)
 
 # rename
 start("old", "stty -echo; echo ready; echo hello; while read cmd; do eval \"$cmd\"; done")
+wait_for(lambda: b"hello" in log("old"))
 out = atch("rename", "old", "new")
 check("rename says so", b"session 'old' renamed to 'new'" in out, out)
 check("rename moves every file", files("old") == [] and files("new") == ["new", "new.log", "new.ppid"], files("new"))
@@ -110,6 +111,7 @@ check("clear works in a renamed session", b"hello" not in log("again"), log("aga
 
 # The old name is free again, and its new user is a different session.
 start("old", "stty -echo; echo ready; while read cmd; do eval \"$cmd\"; done")
+wait_for(lambda: b"ready" in log("old"))
 out = inside("again", "'%s' current" % ATCH)
 check("a session taking the old name does not confuse the renamed one", out.startswith(b"again\r\n"), out)
 out = inside("old", "'%s' current" % ATCH)
@@ -117,7 +119,7 @@ check("nor the other way around", out.startswith(b"old\r\n"), out)
 
 # again -> inner -> again would loop, whatever again was called at first.
 inside("again", "'%s' start inner sh -c 'stty -echo; echo ready; while read cmd; do eval \"\\$cmd\"; done'" % ATCH)
-time.sleep(0.2)
+wait_for(lambda: b"ready" in log("inner"))
 out = inside("inner", "'%s' current" % ATCH)
 check("nested sessions show the new name", out.startswith(b"again > inner\r\n") or out.startswith(b"old > inner\r\n"), out)
 out = inside("inner", "'%s' attach again" % ATCH)

@@ -24,9 +24,13 @@ def push(name, text):
 
 def shell(name, line, until, program=("bash", "--norc", "-i")):
     """Start an interactive shell and type a line."""
+    query = b"\033[0c"
     session(name, *program)
     push(name, line + "\n")
-    wait_for(lambda: until in log(name))
+    wait_for(lambda: until in log(name) or query in log(name))
+    if query in log(name):      # fish waits for an answer from the terminal
+        push(name, "\033[?62c")
+        wait_for(lambda: until in log(name))
 
 
 def running(pid):
@@ -116,8 +120,9 @@ if running(pid):
     os.kill(pid, signal.SIGKILL)
 
 # A program that does not use the terminal is still a session.
-CLOSED = "exec </dev/null >/dev/null 2>&1; "
-session("closed", "sh", "-c", CLOSED + "sleep 0.7; echo again >/dev/tty; exec sleep 97")
+# (By its name: /dev/tty is gone for good on FreeBSD.)
+CLOSED = "tty=$(tty); exec </dev/null >/dev/null 2>&1; "
+session("closed", "sh", "-c", CLOSED + "sleep 0.7; echo again >$tty; exec sleep 97")
 time.sleep(0.4)
 check("a program can close the terminal", listed("closed"))
 wait_for(lambda: b"again" in log("closed"))
