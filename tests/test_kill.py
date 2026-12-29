@@ -98,6 +98,13 @@ if shutil.which("bash"):
     check("so can the foreground job of a shell",
           b"stopped" in out and in_order(log("cleanjob"), b"cleaning", b"cleaned", b"ended after"), (out, log("cleanjob")))
 
+# bash can miss a SIGHUP while it prepares to show its prompt.
+session("missed", "sh", "-c", "trap '' TERM; trap 'n=x$n; echo hup; [ $n = xx ] && exit' HUP; "
+                              "echo ready; while :; do sleep 0.1; done")
+wait_for(lambda: b"ready" in log("missed"))
+out = atch("kill", "missed")
+check("a shell that misses SIGHUP gets another", b"stopped" in out and log("missed").count(b"hup") == 2, (out, log("missed")))
+
 # The program has ended, its background job has the terminal.
 session("left", "sh", "-c", "trap '' HUP; sleep 97 & echo $! > ~/left; echo bye")
 pid = job("left")

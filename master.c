@@ -91,9 +91,9 @@ static int program_status;
 static int pty_closed;
 /* Set when a client has asked to end the session. */
 static int kill_requested;
-/* How often to check yet if the program needs a SIGHUP, see hang_up(), and the
-** process group of the client that asked. */
-static int hangup_checks;
+/* Until when to check if the program needs a SIGHUP, when to send the next one,
+** see hang_up(), and the process group of the client that asked. */
+static long long hangup_end, hangup_next;
 static pid_t killer_pgrp;
 
 /* Persistent session log */
@@ -389,6 +389,14 @@ static void kill_session(struct pty *pty, int sig)
 		kill(-pty->pid, sig);
 }
 
+static long long now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
 /* Has the program been told to ignore SIGTERM? Interactive shells do that. */
 static int ignores_sigterm(pid_t pid)
 {
@@ -424,16 +432,24 @@ static int ignores_sigterm(pid_t pid)
 ** its background jobs, as if a terminal window was closed. Others do not get
 ** one, it could interrupt them while they are cleaning up. For the same reason,
 ** wait until the shell's foreground job is gone (unless that is 'atch kill').
+** Repeat it: bash can miss a signal that arrives just before it waits for input.
 */
 static void hang_up(void)
 {
-	pid_t pgrp = tcgetpgrp(the_pty.fd);
+	long long now = now_ms();
+	pid_t pgrp;
 
-	hangup_checks--;
+	if (now >= hangup_end) {
+		hangup_end = 0;
+		return;
+	}
+	if (now < hangup_next)
+		return;
+	pgrp = tcgetpgrp(the_pty.fd);
 	if ((pgrp == the_pty.pid || (pgrp > 0 && pgrp == killer_pgrp)) &&
 	    ignores_sigterm(the_pty.pid)) {
 		kill(the_pty.pid, SIGHUP);
-		hangup_checks = 0;
+		hangup_next = now + 1000;
 	}
 }
 
@@ -958,7 +974,8 @@ static void client_activity(struct client *p)
 		killer_pgrp = pgrp;
 		kill_requested = 1;
 		/* The client gives up after 5 seconds. */
-		hangup_checks = sig == SIGTERM ? 100 : 0;
+		hangup_end = sig == SIGTERM ? now_ms() + 5000 : 0;
+		hangup_next = 0;
 		kill_session(&the_pty, sig);
 	}
 }
@@ -1046,7 +1063,7 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 				end_killed_session();
 			if (pty_closed)
 				end_session();
-		} else if (hangup_checks) {
+		} else if (hangup_end) {
 			hang_up();
 			tv.tv_sec = 0;
 			tv.tv_nsec = 50 * 1000000;
@@ -1096,7 +1113,7 @@ static void master_process(int s, char **argv, int waitattach, int statusfd)
 		/* Wait for something to happen. The program can open the
 		 ** terminal again, so check for that now and then. */
 		n = pselect(highest_fd + 1, &readfds, &writefds, NULL,
-			    pty_closed || hangup_checks ? &tv : NULL, &unblocked);
+			    pty_closed || hangup_end ? &tv : NULL, &unblocked);
 		if (n < 0) {
 			if (errno == EINTR || errno == EAGAIN)
 				continue;
