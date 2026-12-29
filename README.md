@@ -261,11 +261,16 @@ atch attach -n 100 work        # replay only the last 100 lines
 atch -e '^A' attach work       # detach with Ctrl-A instead
 ```
 
-**Keep a shell open after the command ends**
+**Run a command in a shell that stays open**
 
 ```sh
-atch new build -- sh -c 'make -j4; exec "$SHELL"'
+atch start build
+echo 'make -j4' | atch push build
+atch attach build
 ```
+
+The command runs in the session's own shell, so its exit status (`$?`) and any
+variables it exports are there when you attach.
 
 **Run something in the background**
 
